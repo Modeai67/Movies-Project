@@ -200,6 +200,30 @@ export async function handleTursoRequest({
       };
     }
 
+    if (action === 'fetchAppApk') {
+      const data = await executeTursoReadWithSchema(
+        [{ sql: "SELECT value_json FROM app_settings WHERE key = 'app_apk' LIMIT 1" }],
+        env
+      );
+      const result = data?.results?.[0]?.response?.result;
+      let appApk = null;
+      if (result?.rows?.length) {
+        const obj = parseTursoRowObject(result.cols, result.rows[0]);
+        if (obj.value_json) {
+          try {
+            appApk = JSON.parse(obj.value_json);
+          } catch {
+            appApk = null;
+          }
+        }
+      }
+      return {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=30, s-maxage=120' },
+        data: { appApk },
+      };
+    }
+
     await ensureTursoServerSchema(env);
 
     if (method !== 'POST') {
@@ -263,6 +287,35 @@ export async function handleTursoRequest({
         await tursoExecuteServer(allowed.map(buildMovieUpsertStmt), env);
       }
       return { status: 200, headers: { 'Content-Type': 'application/json' }, data: { ok: true, count: allowed.length } };
+    }
+
+    if (action === 'saveAppApk') {
+      if (!isSuper) {
+        return { status: 403, headers: { 'Content-Type': 'application/json' }, data: { error: 'Super Admin permission required' } };
+      }
+      const appApk = payload.appApk;
+      if (!appApk || !appApk.apkUrl || !appApk.versionName) {
+        return { status: 400, headers: { 'Content-Type': 'application/json' }, data: { error: 'Missing APK URL or version name' } };
+      }
+      const now = Date.now();
+      await tursoExecuteServer(
+        [
+          {
+            sql: "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES ('app_apk', ?, ?)",
+            args: [JSON.stringify(appApk), now],
+          },
+        ],
+        env
+      );
+      return { status: 200, headers: { 'Content-Type': 'application/json' }, data: { ok: true } };
+    }
+
+    if (action === 'deleteAppApk') {
+      if (!isSuper) {
+        return { status: 403, headers: { 'Content-Type': 'application/json' }, data: { error: 'Super Admin permission required' } };
+      }
+      await tursoExecuteServer([{ sql: "DELETE FROM app_settings WHERE key = 'app_apk'" }], env);
+      return { status: 200, headers: { 'Content-Type': 'application/json' }, data: { ok: true } };
     }
 
     if (action === 'deleteMovie') {

@@ -106,6 +106,13 @@ export async function ensureTursoServerSchema(env = process.env, forceCheck = fa
           updated_at INTEGER
         )`,
       },
+      {
+        sql: `CREATE TABLE IF NOT EXISTS app_settings (
+          key TEXT PRIMARY KEY,
+          value_json TEXT,
+          updated_at INTEGER
+        )`,
+      },
     ],
     env
   );

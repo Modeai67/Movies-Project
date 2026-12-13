@@ -136,3 +136,29 @@ export async function trackMovieDownload(movieId, title) {
     markRtdbDegraded();
   }
 }
+
+export async function trackApkDownload(versionName = '') {
+  const dateKey = getTodayKey();
+  syncAnalyticsToTurso(dateKey, 'downloads');
+  if (!isRtdbHealthyNow()) return;
+
+  const label = sanitizeText(
+    versionName ? `FilmyHub Android APK v${versionName}` : 'FilmyHub Android APK',
+    200
+  );
+  try {
+    await update(ref(rtdb, `analytics/daily/${dateKey}`), {
+      date: dateKey,
+      downloads: increment(1),
+      updatedAt: serverTimestamp(),
+    });
+    await update(ref(rtdb, 'analytics/movies/app_apk_latest'), {
+      id: 'app_apk_latest',
+      title: label,
+      downloads: increment(1),
+      lastDownloadedAt: Date.now(),
+    });
+  } catch {
+    markRtdbDegraded();
+  }
+}

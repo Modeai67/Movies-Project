@@ -203,3 +203,25 @@ export async function syncAnalyticsToTurso(dateKey, field) {
     return false;
   }
 }
+
+export async function fetchAppApkFromTurso() {
+  if (!isTursoConfigured()) return null;
+  try {
+    const data = await callTursoProxy('fetchAppApk', {}, { method: 'GET' });
+    return data?.appApk || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveAppApkToTurso(appApk) {
+  if (!isTursoConfigured() || !appApk?.apkUrl) return false;
+  const res = await callTursoProxy('saveAppApk', { appApk }, { requireAuth: true });
+  return Boolean(res);
+}
+
+export async function deleteAppApkFromTurso() {
+  if (!isTursoConfigured()) return false;
+  const res = await callTursoProxy('deleteAppApk', {}, { requireAuth: true });
+  return Boolean(res);
+}

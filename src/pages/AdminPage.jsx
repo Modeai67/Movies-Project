@@ -26,10 +26,12 @@ import {
   Lock,
   LogOut,
   Plus,
+  RotateCcw,
   Search,
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
   Star,
   Trash2,
   Upload,
@@ -42,6 +44,12 @@ import { loadCatalogMovies, mergeWithCatalog } from '../data/catalogMovies';
 import { DEFAULT_CATEGORIES, mergeCategories } from '../data/categories';
 import { rtdb } from '../firebase';
 import { getTodayKey } from '../services/analyticsTracker';
+import {
+  deleteAppApkWithFailover,
+  sanitizeApkUrl,
+  saveAppApkWithFailover,
+  useLatestAppApk,
+} from '../services/appApkService';
 import {
   isRtdbHealthyNow,
   markRtdbDegraded,
@@ -222,6 +230,31 @@ export default function AdminPage() {
   const [tursoReady, setTursoReady] = useState(null);
   const [activeMoviesSource, setActiveMoviesSource] = useState('');
   const [lastSyncedAt, setLastSyncedAt] = useState(0);
+
+  // Android APK management state
+  const liveApkConfig = useLatestAppApk();
+  const [apkForm, setApkForm] = useState(null);
+  const [apkTesting, setApkTesting] = useState(false);
+  const [apkTestMsg, setApkTestMsg] = useState('');
+
+  const defaultApkForm = useMemo(
+    () => ({
+      enabled: liveApkConfig?.enabled !== false,
+      appName: liveApkConfig?.appName || 'FilmyHub App',
+      versionName: liveApkConfig?.versionName || '1.0.0',
+      versionCode: String(liveApkConfig?.versionCode || 1),
+      apkUrl: liveApkConfig?.apkUrl || '',
+      backupUrl: liveApkConfig?.backupUrl || '',
+      fileSize: liveApkConfig?.fileSize || '',
+      minAndroid: liveApkConfig?.minAndroid || 'Android 7.0+',
+      whatsNew: liveApkConfig?.whatsNew || '',
+    }),
+    [liveApkConfig]
+  );
+  const currentApkForm = apkForm || defaultApkForm;
+  const updateApkField = (field, value) => {
+    setApkForm((prev) => ({ ...(prev || defaultApkForm), [field]: value }));
+  };
 
   // Sub-admin grant form
   const [newAdminUid, setNewAdminUid] = useState('');
@@ -1990,6 +2023,218 @@ export default function AdminPage() {
     setStatusMsg('Cleared admin activity logs.');
   };
 
+  const handleTestApkUrl = async () => {
+    const cleanUrl = sanitizeApkUrl(currentApkForm.apkUrl);
+    if (!cleanUrl) {
+      setApkTestMsg('Invalid APK URL. Use https://... or a /downloads/...apk path.');
+      return;
+    }
+    setApkTesting(true);
+    setApkTestMsg('Checking APK link...');
+    try {
+      if (cleanUrl.startsWith('/')) {
+        const res = await fetch(cleanUrl, { method: 'HEAD' });
+        setApkTestMsg(
+          res.ok
+            ? `OK (${res.status}) — Hosted APK file is reachable!`
+            : `Failed (${res.status}) — File not found at ${cleanUrl}`
+        );
+      } else {
+        const res = await fetch('/api/check-links', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ urls: [cleanUrl] }),
+        });
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json')) {
+          setApkTestMsg('URL syntax looks valid (live link probe runs after Netlify deploy).');
+        } else {
+          const data = await res.json();
+          const result = data?.results?.[cleanUrl];
+          if (result?.dead) {
+            setApkTestMsg(`Link unreachable (HTTP ${result.status || 'Error'}). Check URL!`);
+          } else if (result?.instant) {
+            setApkTestMsg('Verified Direct Download APK link (instant start)!');
+          } else if (result?.working) {
+            setApkTestMsg('Link responds OK (external download page or redirect).');
+          } else {
+            setApkTestMsg('Could not verify link response.');
+          }
+        }
+      }
+    } catch {
+      setApkTestMsg('Could not probe URL from browser.');
+    } finally {
+      setApkTesting(false);
+    }
+  };
+
+  const handleBumpApkVersion = () => {
+    const nextCode = (Number(liveApkConfig?.versionCode) || 1) + 1;
+    setApkForm({
+      ...defaultApkForm,
+      versionCode: String(nextCode),
+      versionName: '',
+      apkUrl: '',
+      backupUrl: '',
+      whatsNew: '',
+    });
+    setApkTestMsg('');
+    setStatusMsg(`Ready for new APK update (Build #${nextCode}) — enter new version & APK URL.`);
+  };
+
+  const handleSaveAppApk = async (e) => {
+    e.preventDefault();
+    if (!isSuperAdmin) return;
+    setErrorMsg('');
+    setStatusMsg('');
+
+    const cleanApkUrl = sanitizeApkUrl(currentApkForm.apkUrl);
+    const cleanVersion = sanitizeText(currentApkForm.versionName, 40);
+    if (!cleanApkUrl || !cleanVersion) {
+      setErrorMsg('Please enter a valid APK Download URL and Version (e.g. 1.0.0).');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const prevHistory = Array.isArray(liveApkConfig?.history) ? liveApkConfig.history : [];
+      let nextHistory = prevHistory;
+      if (
+        liveApkConfig?.apkUrl &&
+        (liveApkConfig.apkUrl !== cleanApkUrl || liveApkConfig.versionName !== cleanVersion)
+      ) {
+        const snapshot = {
+          versionName: liveApkConfig.versionName,
+          versionCode: liveApkConfig.versionCode,
+          apkUrl: liveApkConfig.apkUrl,
+          backupUrl: liveApkConfig.backupUrl || '',
+          fileSize: liveApkConfig.fileSize || '',
+          minAndroid: liveApkConfig.minAndroid || 'Android 7.0+',
+          whatsNew: liveApkConfig.whatsNew || '',
+          updatedAt: liveApkConfig.updatedAt || Date.now(),
+        };
+        nextHistory = [
+          snapshot,
+          ...prevHistory.filter(
+            (h) => !(h.versionName === snapshot.versionName && h.apkUrl === snapshot.apkUrl)
+          ),
+        ].slice(0, 5);
+      }
+
+      const payload = {
+        enabled: Boolean(currentApkForm.enabled),
+        appName: sanitizeText(currentApkForm.appName || 'FilmyHub App', 80) || 'FilmyHub App',
+        versionName: cleanVersion,
+        versionCode: Math.max(1, Number(currentApkForm.versionCode) || 1),
+        apkUrl: cleanApkUrl,
+        backupUrl: sanitizeApkUrl(currentApkForm.backupUrl),
+        fileSize: sanitizeText(currentApkForm.fileSize, 40),
+        minAndroid: sanitizeText(currentApkForm.minAndroid || 'Android 7.0+', 40) || 'Android 7.0+',
+        whatsNew: sanitizeText(currentApkForm.whatsNew, 1500),
+        updatedAt: Date.now(),
+        updatedBy: user.uid,
+        history: nextHistory,
+      };
+
+      const { rtdbOk, tursoOk } = await saveAppApkWithFailover(payload);
+      const isUpdate = Boolean(liveApkConfig?.apkUrl);
+      await logAdminAction(
+        isUpdate ? 'Updated Latest APK' : 'Published New APK',
+        `v${payload.versionName} (#${payload.versionCode})`
+      );
+      setApkForm(null);
+      setApkTestMsg('');
+      setStatusMsg(
+        `${isUpdate ? 'Updated' : 'Published'} ${payload.appName} v${payload.versionName} (${
+          !rtdbOk ? 'Turso Failover' : tursoOk ? 'Firebase + Turso' : 'Firebase'
+        })! Users can now download the latest APK.`
+      );
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to save APK release.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRestoreApkVersion = async (item) => {
+    if (!isSuperAdmin || !item?.apkUrl) return;
+    if (!window.confirm(`Restore APK v${item.versionName} as the latest active download?`)) {
+      return;
+    }
+    setSaving(true);
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const prevHistory = Array.isArray(liveApkConfig?.history) ? liveApkConfig.history : [];
+      const currentSnap = liveApkConfig?.apkUrl
+        ? {
+            versionName: liveApkConfig.versionName,
+            versionCode: liveApkConfig.versionCode,
+            apkUrl: liveApkConfig.apkUrl,
+            backupUrl: liveApkConfig.backupUrl || '',
+            fileSize: liveApkConfig.fileSize || '',
+            minAndroid: liveApkConfig.minAndroid || 'Android 7.0+',
+            whatsNew: liveApkConfig.whatsNew || '',
+            updatedAt: liveApkConfig.updatedAt || Date.now(),
+          }
+        : null;
+      const filtered = prevHistory.filter(
+        (h) => !(h.versionName === item.versionName && h.apkUrl === item.apkUrl)
+      );
+      const nextHistory = currentSnap
+        ? [currentSnap, ...filtered].slice(0, 5)
+        : filtered.slice(0, 5);
+
+      const { rtdbOk, tursoOk } = await saveAppApkWithFailover({
+        enabled: true,
+        appName: liveApkConfig?.appName || 'FilmyHub App',
+        versionName: item.versionName,
+        versionCode: Math.max(
+          Number(item.versionCode) || 1,
+          (Number(liveApkConfig?.versionCode) || 1) + 1
+        ),
+        apkUrl: item.apkUrl,
+        backupUrl: item.backupUrl || '',
+        fileSize: item.fileSize || '',
+        minAndroid: item.minAndroid || 'Android 7.0+',
+        whatsNew: item.whatsNew || '',
+        updatedAt: Date.now(),
+        updatedBy: user.uid,
+        history: nextHistory,
+      });
+      await logAdminAction('Restored APK Version', `v${item.versionName}`);
+      setApkForm(null);
+      setStatusMsg(
+        `Restored v${item.versionName} as latest APK (${
+          !rtdbOk ? 'Turso Failover' : tursoOk ? 'Firebase + Turso' : 'Firebase'
+        })!`
+      );
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to restore APK version.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteAppApk = async () => {
+    if (!isSuperAdmin || !liveApkConfig) return;
+    if (!window.confirm('Remove Android APK download from the site?')) return;
+    setSaving(true);
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await deleteAppApkWithFailover();
+      await logAdminAction('Removed Android APK', `v${liveApkConfig.versionName}`);
+      setApkForm(null);
+      setStatusMsg('Removed Android APK release from the site.');
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to delete APK.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6">
       {/* Top Admin Header */}
@@ -2105,17 +2350,32 @@ export default function AdminPage() {
           )}
 
           {isSuperAdmin && (
-            <button
-              type="button"
-              onClick={() => setTab('admins')}
-              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer ${
-                tab === 'admins'
-                  ? 'bg-red-600 text-white'
-                  : 'bg-white/10 text-slate-300 hover:bg-white/15'
-              }`}
-            >
-              <Users size={15} /> Manage Admins ({adminsList.length})
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => setTab('admins')}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer ${
+                  tab === 'admins'
+                    ? 'bg-red-600 text-white'
+                    : 'bg-white/10 text-slate-300 hover:bg-white/15'
+                }`}
+              >
+                <Users size={15} /> Manage Admins ({adminsList.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('apk')}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer ${
+                  tab === 'apk'
+                    ? 'bg-red-600 text-white'
+                    : 'bg-white/10 text-slate-300 hover:bg-white/15'
+                }`}
+              >
+                <Smartphone size={15} />
+                Android APK
+                {liveApkConfig?.versionName ? ` (v${liveApkConfig.versionName})` : ''}
+              </button>
+            </>
           )}
 
           <button
@@ -3530,6 +3790,309 @@ export default function AdminPage() {
                 </div>
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {tab === 'apk' && isSuperAdmin && (
+        <div className="grid lg:grid-cols-[440px_1fr] gap-6 items-start">
+          {/* Add / Update APK Release Form */}
+          <form
+            onSubmit={handleSaveAppApk}
+            className="rounded-2xl bg-[#131722] border border-white/10 p-5 sm:p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-['Outfit',sans-serif] text-lg font-bold text-white flex items-center gap-2">
+                <Smartphone size={18} className="text-emerald-400" />
+                {liveApkConfig ? 'Update Latest APK' : 'Add Android APK'}
+              </h2>
+              {liveApkConfig && (
+                <button
+                  type="button"
+                  onClick={handleBumpApkVersion}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[11px] font-bold cursor-pointer"
+                >
+                  <Plus size={12} /> New Update
+                </button>
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-xs text-slate-300 font-medium">App Name *</label>
+              <input
+                type="text"
+                required
+                value={currentApkForm.appName}
+                onChange={(e) => updateApkField('appName', e.target.value)}
+                placeholder="FilmyHub App"
+                className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-sm text-white outline-none focus:border-red-500"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-xs text-slate-300 font-medium">Version Name *</label>
+                <input
+                  type="text"
+                  required
+                  value={currentApkForm.versionName}
+                  onChange={(e) => updateApkField('versionName', e.target.value)}
+                  placeholder="1.0.0"
+                  className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-sm text-white outline-none focus:border-red-500"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs text-slate-300 font-medium">Build / Version Code</label>
+                <input
+                  type="number"
+                  min="1"
+                  value={currentApkForm.versionCode}
+                  onChange={(e) => updateApkField('versionCode', e.target.value)}
+                  placeholder="1"
+                  className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-sm text-white outline-none focus:border-red-500"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs text-slate-300 font-medium">Latest APK Download URL *</label>
+                <button
+                  type="button"
+                  disabled={apkTesting || !currentApkForm.apkUrl}
+                  onClick={handleTestApkUrl}
+                  className="px-2.5 py-0.5 rounded-md bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-300 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {apkTesting ? 'Checking...' : 'Test Link'}
+                </button>
+              </div>
+              <input
+                type="text"
+                required
+                value={currentApkForm.apkUrl}
+                onChange={(e) => updateApkField('apkUrl', e.target.value)}
+                placeholder="https://github.com/.../releases/download/v1.0/FilmyHub.apk"
+                className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-sm text-white outline-none focus:border-red-500"
+              />
+              {apkTestMsg && (
+                <p className="text-[11px] text-cyan-300 pt-0.5">{apkTestMsg}</p>
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-xs text-slate-300 font-medium">Backup Mirror URL (Optional)</label>
+              <input
+                type="text"
+                value={currentApkForm.backupUrl}
+                onChange={(e) => updateApkField('backupUrl', e.target.value)}
+                placeholder="https://pixeldrain.com/u/..."
+                className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-sm text-white outline-none focus:border-red-500"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-xs text-slate-300 font-medium">File Size</label>
+                <input
+                  type="text"
+                  value={currentApkForm.fileSize}
+                  onChange={(e) => updateApkField('fileSize', e.target.value)}
+                  placeholder="22.5 MB"
+                  className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-sm text-white outline-none focus:border-red-500"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs text-slate-300 font-medium">Min Android</label>
+                <input
+                  type="text"
+                  value={currentApkForm.minAndroid}
+                  onChange={(e) => updateApkField('minAndroid', e.target.value)}
+                  placeholder="Android 7.0+"
+                  className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-sm text-white outline-none focus:border-red-500"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-xs text-slate-300 font-medium">What&apos;s New / Release Notes</label>
+              <textarea
+                rows={3}
+                value={currentApkForm.whatsNew}
+                onChange={(e) => updateApkField('whatsNew', e.target.value)}
+                placeholder="• Faster video loading&#10;• Fixed download mirrors&#10;• Personalized Featured Hero"
+                className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-sm text-white outline-none focus:border-red-500"
+              />
+            </div>
+
+            <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(currentApkForm.enabled)}
+                onChange={(e) => updateApkField('enabled', e.target.checked)}
+                className="rounded border-white/20"
+              />
+              Show &ldquo;Download Latest APK&rdquo; button live to users
+            </label>
+
+            <div className="rounded-xl bg-[#0b0d13] border border-white/10 p-3 text-[11px] text-slate-400 space-y-1">
+              <div className="font-semibold text-slate-200">Free APK Hosting Tip:</div>
+              <p>
+                Upload your <code>.apk</code> file to <strong>GitHub Releases</strong>,{' '}
+                <strong>Pixeldrain</strong>, <strong>Cloudflare R2</strong>, or place it in{' '}
+                <code>public/downloads/app.apk</code> and paste the link above so users download at full speed.
+              </p>
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                type="submit"
+                disabled={saving}
+                className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-sm cursor-pointer"
+              >
+                {saving
+                  ? 'Saving APK...'
+                  : liveApkConfig
+                  ? 'Update Latest APK'
+                  : 'Publish New APK'}
+              </button>
+              {apkForm && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setApkForm(null);
+                    setApkTestMsg('');
+                  }}
+                  className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-sm text-white cursor-pointer"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+          </form>
+
+          {/* Current Live Release + Rollback History */}
+          <div className="space-y-6">
+            <div className="rounded-2xl bg-[#131722] border border-white/10 p-5 sm:p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-['Outfit',sans-serif] text-lg font-bold text-white">
+                  Current Live APK Release
+                </h2>
+                <Link
+                  to="/app"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-semibold text-slate-200"
+                >
+                  Preview User Download Page <ExternalLink size={12} />
+                </Link>
+              </div>
+
+              {!liveApkConfig ? (
+                <div className="rounded-xl border border-dashed border-white/15 bg-[#0b0d13] p-8 text-center text-sm text-slate-400">
+                  No Android APK published yet. Fill out the form on the left to add your first APK release!
+                </div>
+              ) : (
+                <div className="rounded-xl bg-[#0b0d13] border border-white/10 p-4 space-y-3">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-base font-extrabold text-white">
+                          {liveApkConfig.appName}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-xs font-bold">
+                          v{liveApkConfig.versionName} (Build #{liveApkConfig.versionCode})
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                            liveApkConfig.enabled
+                              ? 'bg-cyan-500/20 text-cyan-300'
+                              : 'bg-amber-500/20 text-amber-300'
+                          }`}
+                        >
+                          {liveApkConfig.enabled ? 'Visible to Users' : 'Hidden Draft'}
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-400 mt-1 flex flex-wrap gap-3">
+                        {liveApkConfig.fileSize && <span>Size: {liveApkConfig.fileSize}</span>}
+                        <span>Min OS: {liveApkConfig.minAndroid}</span>
+                        <span>
+                          Updated:{' '}
+                          {liveApkConfig.updatedAt
+                            ? new Date(liveApkConfig.updatedAt).toLocaleString()
+                            : 'Just now'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <a
+                        href={liveApkConfig.apkUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold"
+                      >
+                        <Download size={13} /> Download
+                      </a>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={handleDeleteAppApk}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-red-500/15 hover:bg-red-500/25 text-red-300 text-xs font-semibold cursor-pointer"
+                      >
+                        <Trash2 size={13} /> Delete
+                      </button>
+                    </div>
+                  </div>
+
+                  {liveApkConfig.whatsNew && (
+                    <div className="text-xs text-slate-300 whitespace-pre-line border-t border-white/10 pt-2.5">
+                      <span className="font-semibold text-white block mb-1">What&apos;s New:</span>
+                      {liveApkConfig.whatsNew}
+                    </div>
+                  )}
+
+                  <div className="text-[11px] text-slate-500 break-all border-t border-white/5 pt-2">
+                    Primary URL: {liveApkConfig.apkUrl}
+                    {liveApkConfig.backupUrl && (
+                      <div className="mt-0.5">Backup Mirror: {liveApkConfig.backupUrl}</div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {Array.isArray(liveApkConfig?.history) && liveApkConfig.history.length > 0 && (
+              <div className="rounded-2xl bg-[#131722] border border-white/10 p-5 sm:p-6 space-y-3">
+                <h3 className="font-['Outfit',sans-serif] text-base font-bold text-white flex items-center gap-2">
+                  <RotateCcw size={16} className="text-amber-400" />
+                  Previous Versions ({liveApkConfig.history.length})
+                </h3>
+                <div className="space-y-2">
+                  {liveApkConfig.history.map((item, idx) => (
+                    <div
+                      key={`${item.versionName}-${idx}`}
+                      className="rounded-xl bg-[#0b0d13] border border-white/10 p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-bold text-white">
+                          v{item.versionName} (Build #{item.versionCode})
+                          {item.fileSize ? ` • ${item.fileSize}` : ''}
+                        </div>
+                        <div className="text-[11px] text-slate-400 truncate max-w-md">
+                          {item.apkUrl}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => handleRestoreApkVersion(item)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[11px] font-bold cursor-pointer"
+                      >
+                        <RotateCcw size={12} /> Restore
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -1,7 +1,11 @@
 import { Link, NavLink } from 'react-router-dom';
-import { Bookmark, Clapperboard, Home, Search } from 'lucide-react';
+import { Bookmark, Clapperboard, Home, Search, Smartphone } from 'lucide-react';
+import { useLatestAppApk } from '../services/appApkService';
 
 export default function Navbar() {
+  const latestApk = useLatestAppApk();
+  const hasLiveApk = Boolean(latestApk && latestApk.enabled !== false && latestApk.apkUrl);
+
   const desktopLinkClass = ({ isActive }) =>
     `inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-sm font-medium transition ${
       isActive
@@ -46,6 +50,21 @@ export default function Navbar() {
               <Bookmark size={15} />
               <span>Watchlist</span>
             </NavLink>
+            {hasLiveApk && (
+              <NavLink
+                to="/app"
+                className={({ isActive }) =>
+                  `inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-sm font-semibold border transition ${
+                    isActive
+                      ? 'bg-emerald-600 border-emerald-500 text-white'
+                      : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25 hover:text-white'
+                  }`
+                }
+              >
+                <Smartphone size={15} />
+                <span>App v{latestApk.versionName}</span>
+              </NavLink>
+            )}
           </nav>
         </div>
       </header>
@@ -67,6 +86,12 @@ export default function Navbar() {
           <Bookmark size={19} />
           <span>Watchlist</span>
         </NavLink>
+        {hasLiveApk && (
+          <NavLink to="/app" className={mobileTabClass}>
+            <Smartphone size={19} />
+            <span>APK</span>
+          </NavLink>
+        )}
       </nav>
     </>
   );

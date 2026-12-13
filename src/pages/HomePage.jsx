@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { onValue, ref } from 'firebase/database';
 import {
   AlertTriangle,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Download,
   LayoutGrid,
   RefreshCw,
+  Smartphone,
 } from 'lucide-react';
 import FeaturedHeroCarousel from '../components/FeaturedHeroCarousel';
 import MovieCard from '../components/MovieCard';
@@ -15,6 +18,8 @@ import { useAuth } from '../context/AuthContext';
 import { mergeWithCatalog, useCatalogMovies } from '../data/catalogMovies';
 import { mergeCategories } from '../data/categories';
 import { rtdb } from '../firebase';
+import { trackApkDownload } from '../services/analyticsTracker';
+import { useLatestAppApk } from '../services/appApkService';
 import {
   buildCatalogIndex,
   fetchLiveOnlineFeeds,
@@ -111,6 +116,8 @@ function MovieRow({ title, movies, loading, onViewAll }) {
 export default function HomePage() {
   const { user } = useAuth();
   const userUid = user?.uid || 'guest';
+  const latestApk = useLatestAppApk();
+  const hasLiveApk = Boolean(latestApk && latestApk.enabled !== false && latestApk.apkUrl);
   const interests = useUserInterests(userUid);
   const tasteSummary = useMemo(() => summarizeUserTopTaste(interests), [interests]);
 
@@ -426,6 +433,49 @@ export default function HomePage() {
               onSelectMovieClick={(m) => recordMovieInteraction(m, 'click', userUid)}
             />
           ) : null}
+
+          {hasLiveApk && (
+            <div className="rounded-2xl bg-gradient-to-r from-emerald-950/70 via-[#121826] to-[#131722] border border-emerald-500/30 p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-3 min-w-0">
+                <span className="w-11 h-11 rounded-xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 grid place-items-center shrink-0">
+                  <Smartphone size={22} />
+                </span>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-['Outfit',sans-serif] text-sm sm:text-base font-extrabold text-white">
+                      {latestApk.appName}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[11px] font-bold">
+                      Latest v{latestApk.versionName}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-300 truncate">
+                    Official Android APK
+                    {latestApk.fileSize ? ` • ${latestApk.fileSize}` : ''}
+                    {latestApk.minAndroid ? ` • ${latestApk.minAndroid}` : ''}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <a
+                  href={latestApk.apkUrl}
+                  download
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => trackApkDownload(latestApk.versionName)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-bold shadow-lg shadow-emerald-600/25 transition"
+                >
+                  <Download size={15} /> Download Latest APK
+                </a>
+                <Link
+                  to="/app"
+                  className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs sm:text-sm font-semibold text-slate-200 transition"
+                >
+                  Details
+                </Link>
+              </div>
+            </div>
+          )}
 
           {sortedCustom.length > 0 && (
             <section className="space-y-4">

@@ -4,8 +4,10 @@ import Navbar from './components/Navbar';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import HomePage from './pages/HomePage';
 import { trackPageView } from './services/analyticsTracker';
+import { useLatestAppApk } from './services/appApkService';
 
 const AdminPage = lazy(() => import('./pages/AdminPage'));
+const AppDownloadPage = lazy(() => import('./pages/AppDownloadPage'));
 const LoginPage = lazy(() => import('./pages/LoginPage'));
 const MovieDetailPage = lazy(() => import('./pages/MovieDetailPage'));
 const SearchPage = lazy(() => import('./pages/SearchPage'));
@@ -67,9 +69,16 @@ function AnalyticsRouteTracker() {
 
 function Footer() {
   const { isActiveAdmin } = useAuth();
+  const latestApk = useLatestAppApk();
+  const hasLiveApk = Boolean(latestApk && latestApk.enabled !== false && latestApk.apkUrl);
   return (
     <footer className="border-t border-white/10 py-6 pb-20 sm:pb-6 text-center text-xs text-slate-500 flex items-center justify-center gap-3 flex-wrap px-4">
       <span>FilmyHub • Movie metadata powered by TMDB &amp; Wikipedia • Realtime sync powered by Firebase</span>
+      {hasLiveApk && (
+        <Link to="/app" className="text-emerald-400 hover:text-emerald-300 underline font-semibold">
+          Download Android App (v{latestApk.versionName})
+        </Link>
+      )}
       {isActiveAdmin && (
         <Link to="/admin" className="text-slate-400 hover:text-white underline">
           Admin Portal
@@ -94,6 +103,7 @@ export default function App() {
                   <Route path="/movie/:id" element={<MovieDetailPage />} />
                   <Route path="/search" element={<SearchPage />} />
                   <Route path="/watchlist" element={<WatchlistPage />} />
+                  <Route path="/app" element={<AppDownloadPage />} />
                   <Route path="/admin" element={<AdminPage />} />
                   <Route path="/login" element={<LoginPage />} />
                   <Route path="*" element={<Navigate to="/" replace />} />

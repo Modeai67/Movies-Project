@@ -28,13 +28,14 @@ function isInstantHeaders(finalUrl, res) {
   if (
     ct.startsWith('video/') ||
     ct.includes('application/octet-stream') ||
+    ct.includes('application/vnd.android.package-archive') ||
     ct.includes('application/zip') ||
     ct.includes('application/x-matroska') ||
     ct.includes('binary/')
   ) {
     return true;
   }
-  if (!ct.includes('text/html') && /\.(?:mkv|mp4|avi|zip|webm)(?:$|[?#])/i.test(finalUrl)) {
+  if (!ct.includes('text/html') && /\.(?:mkv|mp4|avi|zip|webm|apk)(?:$|[?#])/i.test(finalUrl)) {
     return true;
   }
   if (/pixeldrain\.|video-downloads\.googleusercontent\.com/i.test(finalUrl)) {
