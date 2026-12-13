@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
   onDisconnect,
@@ -33,6 +33,7 @@ import { trackMovieDownload, trackMovieView } from '../services/analyticsTracker
 import { subscribeFastestMovieById } from '../services/movieDataSource';
 import { resolveOnlineMovieMeta } from '../services/ratingEnricher';
 import { fetchMovieExtrasByTitle, getImageUrl } from '../services/tmdb';
+import { recordMovieInteraction } from '../services/userPreferences';
 import { fetchWikiMovieExtras, usePreferredPoster } from '../services/wikiPoster';
 import {
   isDirectDownloadUrl,
@@ -75,6 +76,7 @@ export default function MovieDetailPage() {
   const [shotFallbacks, setShotFallbacks] = useState({});
   const [lastCommentAt, setLastCommentAt] = useState(0);
   const [mirrorHealthState, setMirrorHealthState] = useState({ key: '', map: {} });
+  const recordedTasteIdRef = useRef('');
 
   useEffect(() => {
     if (!movie?.id || !Array.isArray(movie.downloads) || movie.downloads.length === 0) {
@@ -126,8 +128,12 @@ export default function MovieDetailPage() {
   useEffect(() => {
     if (movie?.id) {
       trackMovieView(movie.id, movie.title);
+      if (recordedTasteIdRef.current !== String(movie.id)) {
+        recordedTasteIdRef.current = String(movie.id);
+        recordMovieInteraction(movie, 'view', user?.uid || 'guest');
+      }
     }
-  }, [movie?.id, movie?.title]);
+  }, [movie, user?.uid]);
 
   // Live comments listener
   useEffect(() => {
@@ -474,6 +480,9 @@ export default function MovieDetailPage() {
               ...list,
             ];
         localStorage.setItem('filmyhub_guest_watchlist', JSON.stringify(updated));
+        if (!inWatchlist) {
+          recordMovieInteraction(movie, 'watchlist', 'guest');
+        }
         setInWatchlist(!inWatchlist);
       } catch {
         setActionError('Could not update watchlist in browser storage.');
@@ -499,6 +508,7 @@ export default function MovieDetailPage() {
           vote_average: safeRating,
           addedAt: serverTimestamp(),
         });
+        recordMovieInteraction(movie, 'watchlist', user.uid);
       }
     } catch (err) {
       setActionError(err.message || 'Failed to update watchlist.');
@@ -795,6 +805,7 @@ export default function MovieDetailPage() {
                               return;
                             }
                             trackMovieDownload(movie.id, movie.title);
+                            recordMovieInteraction(movie, 'download', user?.uid || 'guest');
                           }}
                           className={`inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-bold transition ${btnClass}`}
                         >
