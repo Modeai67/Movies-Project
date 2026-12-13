@@ -1,19 +1,68 @@
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Film, Play, Star } from 'lucide-react';
+import {
+  enqueueCardRatingLookup,
+  peekCardCachedRating,
+} from '../services/ratingEnricher';
 import { usePreferredPoster } from '../services/wikiPoster';
 
 export default function MovieCard({ movie, fullWidth = false }) {
   const year = movie.release_date ? movie.release_date.slice(0, 4) : movie.year || 'TBA';
+  const yearStr = year === 'TBA' ? '' : String(year);
   const {
     url: posterUrl,
     isChecking,
     handleError: handlePosterError,
   } = usePreferredPoster(
     movie.title,
-    year === 'TBA' ? '' : String(year),
+    yearStr,
     movie.poster_path || '',
     'w342'
   );
+
+  const directRating = Number(movie?.vote_average);
+  const ratingKey = `${movie?.id || ''}__${movie?.title || ''}__${yearStr}`;
+  const cachedRating =
+    !(directRating > 0) && movie?.title
+      ? peekCardCachedRating({
+          title: movie.title,
+          year: yearStr,
+          imdbId: movie.imdb_id || '',
+        })
+      : null;
+
+  const [lazyRatingState, setLazyRatingState] = useState(null);
+
+  useEffect(() => {
+    if (directRating > 0 || cachedRating !== null || !movie?.title) {
+      return undefined;
+    }
+    let cancelled = false;
+    const job = enqueueCardRatingLookup({
+      title: movie.title,
+      year: yearStr,
+      imdbId: movie.imdb_id || '',
+    });
+    job.promise.then((val) => {
+      if (!cancelled) {
+        setLazyRatingState({ key: ratingKey, val });
+      }
+    });
+    return () => {
+      cancelled = true;
+      job.cancel();
+    };
+  }, [directRating, cachedRating, movie?.title, movie?.imdb_id, yearStr, ratingKey]);
+
+  const resolvedRating =
+    directRating > 0
+      ? directRating
+      : cachedRating !== null
+        ? cachedRating
+        : lazyRatingState?.key === ratingKey
+          ? lazyRatingState.val
+          : null;
 
   const topQuality =
     Array.isArray(movie.downloads) && movie.downloads.length > 0
@@ -64,10 +113,22 @@ export default function MovieCard({ movie, fullWidth = false }) {
             <span />
           )}
 
-          {typeof movie.vote_average === 'number' && movie.vote_average > 0 && (
+          {resolvedRating > 0 ? (
             <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/75 backdrop-blur-sm border border-white/15 text-amber-400 text-[11px] font-bold">
               <Star size={10} fill="currentColor" />
-              {movie.vote_average.toFixed(1)}
+              {resolvedRating.toFixed(1)}
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-black/65 backdrop-blur-sm border border-white/10 text-slate-300 text-[10px] font-semibold">
+              <Star
+                size={10}
+                className={
+                  resolvedRating === null
+                    ? 'text-amber-400/70 animate-pulse'
+                    : 'text-slate-400'
+                }
+              />
+              {resolvedRating === null ? '...' : 'N/A'}
             </span>
           )}
         </div>

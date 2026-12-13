@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { sanitizeHttpUrl } from '../utils/security';
-import { getImageUrl } from './tmdb';
+import { sanitizeHttpUrl } from '../utils/security.js';
+import { getImageUrl } from './tmdb.js';
 
 const CACHE_KEY = 'filmyhub_wiki_posters_v3';
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -131,6 +131,16 @@ function isStrictTitleMatch(searchTitle, rawTitle, year, page) {
   return true;
 }
 
+async function fetchWithTimeout(url, timeoutMs = 4500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function queryWikipedia(searchTerm) {
   const url = new URL('https://en.wikipedia.org/w/api.php');
   url.searchParams.set('action', 'query');
@@ -145,7 +155,7 @@ async function queryWikipedia(searchTerm) {
   url.searchParams.set('pithumbsize', '500');
   url.searchParams.set('pilicense', 'any');
 
-  const res = await fetch(url.toString());
+  const res = await fetchWithTimeout(url.toString());
   if (!res.ok) return [];
   const data = await res.json();
   const pages = data?.query?.pages;
@@ -261,7 +271,7 @@ export async function fetchWikiMovieExtras(title, year = '') {
       wdUrl.searchParams.set('format', 'json');
       wdUrl.searchParams.set('origin', '*');
 
-      const res = await fetch(wdUrl.toString());
+      const res = await fetchWithTimeout(wdUrl.toString());
       if (res.ok) {
         const data = await res.json();
         const claimsObj = data?.entities?.[qid]?.claims || {};
@@ -285,7 +295,7 @@ export async function fetchWikiMovieExtras(title, year = '') {
     }
 
     if (!rating && isSeriesTitle(title)) {
-      const tvRes = await fetch(
+      const tvRes = await fetchWithTimeout(
         `https://api.tvmaze.com/singlesearch/shows?q=${encodeURIComponent(searchTitle)}`
       );
       if (tvRes.ok) {

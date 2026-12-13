@@ -24,16 +24,22 @@ import {
   Trash2,
   Users,
   X,
+  Zap,
 } from 'lucide-react';
 import { DetailSkeleton } from '../components/Skeletons';
 import { useAuth } from '../context/AuthContext';
 import { findCatalogMovieById } from '../data/catalogMovies';
 import { rtdb } from '../firebase';
 import { trackMovieDownload, trackMovieView } from '../services/analyticsTracker';
-import { fetchOnlineMovieMeta } from '../services/onlineRating';
+import { resolveOnlineMovieMeta } from '../services/ratingEnricher';
 import { fetchMovieDetail, fetchMovieExtrasByTitle, getImageUrl } from '../services/tmdb';
 import { fetchMovieByIdFromTurso } from '../services/tursoBackup';
 import { fetchWikiMovieExtras, usePreferredPoster } from '../services/wikiPoster';
+import {
+  isDirectDownloadUrl,
+  isDownloadTokenExpired,
+  verifyInstantDownloadMirrors,
+} from '../utils/linkHealth';
 import {
   extractSafeYoutubeId,
   sanitizeHttpUrl,
@@ -69,6 +75,28 @@ export default function MovieDetailPage() {
   const [lightboxUrl, setLightboxUrl] = useState('');
   const [shotFallbacks, setShotFallbacks] = useState({});
   const [lastCommentAt, setLastCommentAt] = useState(0);
+  const [mirrorHealthState, setMirrorHealthState] = useState({ key: '', map: {} });
+
+  useEffect(() => {
+    if (!movie?.id || !Array.isArray(movie.downloads) || movie.downloads.length === 0) {
+      return undefined;
+    }
+    const targetKey = `${movie.id}__${movie.downloads.length}`;
+    let cancelled = false;
+    verifyInstantDownloadMirrors(movie.downloads).then((map) => {
+      if (!cancelled) {
+        setMirrorHealthState({ key: targetKey, map });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [movie?.id, movie?.downloads]);
+
+  const activeMirrorHealth =
+    movie?.id && mirrorHealthState.key === `${movie.id}__${movie.downloads?.length || 0}`
+      ? mirrorHealthState.map
+      : null;
 
   useEffect(() => {
     let cancelled = false;
@@ -213,7 +241,7 @@ export default function MovieDetailPage() {
       });
     }
     if (!hasDirectRating || !hasEmbeddedVideos || !movie.imdb_id) {
-      fetchOnlineMovieMeta({
+      resolveOnlineMovieMeta({
         title: movie.title,
         year: movieYear,
         imdbId: movie.imdb_id || '',
@@ -257,21 +285,25 @@ export default function MovieDetailPage() {
   const discoveredImdbId =
     activeExtras?.imdbId || activeWikiExtras?.imdbId || '';
   useEffect(() => {
+    const resolvedScore = Number(
+      onlineMetaState?.data?.vote_average ?? onlineMetaState?.data?.rating ?? 0
+    );
     if (
       !discoveredImdbId ||
       !extrasKey ||
       onlineMetaState?.key !== extrasKey ||
-      Number(onlineMetaState?.data?.rating) > 0
+      resolvedScore > 0
     ) {
       return undefined;
     }
     let cancelled = false;
-    fetchOnlineMovieMeta({
+    resolveOnlineMovieMeta({
       title: movie?.title || '',
       year: movieYear,
       imdbId: discoveredImdbId,
     }).then((metaData) => {
-      if (!cancelled && Number(metaData?.rating) > 0) {
+      const nextScore = Number(metaData?.vote_average ?? metaData?.rating ?? 0);
+      if (!cancelled && nextScore > 0) {
         setOnlineMetaState({ key: extrasKey, data: metaData });
       }
     });
@@ -283,10 +315,14 @@ export default function MovieDetailPage() {
   const onlineRating = useMemo(() => {
     const imdbId =
       movie?.imdb_id ||
+      activeOnlineMeta?.imdb_id ||
       activeOnlineMeta?.imdbId ||
       activeExtras?.imdbId ||
       activeWikiExtras?.imdbId ||
       '';
+    const onlineMetaScore = Number(
+      activeOnlineMeta?.vote_average ?? activeOnlineMeta?.rating ?? 0
+    );
 
     if (Number(movie?.vote_average) > 0) {
       return {
@@ -296,11 +332,13 @@ export default function MovieDetailPage() {
         imdbId,
       };
     }
-    if (Number(activeOnlineMeta?.rating) > 0) {
+    if (onlineMetaScore > 0) {
       return {
-        score: Number(activeOnlineMeta.rating),
-        count: Number(activeExtras?.voteCount || movie?.vote_count || 0),
-        source: activeOnlineMeta.source || 'IMDb',
+        score: onlineMetaScore,
+        count: Number(
+          activeOnlineMeta?.vote_count || activeExtras?.voteCount || movie?.vote_count || 0
+        ),
+        source: activeOnlineMeta?.ratingSource || activeOnlineMeta?.source || 'IMDb',
         imdbId,
       };
     }
@@ -718,9 +756,19 @@ export default function MovieDetailPage() {
 
         {Array.isArray(movie.downloads) && movie.downloads.length > 0 && (
           <section className="space-y-3">
-            <h2 className="font-['Outfit',sans-serif] text-xl font-bold text-white flex items-center gap-2">
-              <Download size={19} className="text-emerald-400" /> Download Links by Quality
-            </h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-['Outfit',sans-serif] text-xl font-bold text-white flex items-center gap-2">
+                <Download size={19} className="text-emerald-400" /> Download Links by Quality
+              </h2>
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-400/20 border border-amber-400/50 text-amber-300 font-bold">
+                  <Zap size={11} fill="currentColor" /> Yellow = Instant Direct Download
+                </span>
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-semibold">
+                  Green = Mirror Server
+                </span>
+              </div>
+            </div>
             <div className="space-y-3">
               {movie.downloads.map((qBlock, idx) => (
                 <div
@@ -738,24 +786,66 @@ export default function MovieDetailPage() {
                   <div className="grid grid-cols-1 sm:flex sm:flex-wrap gap-2 w-full sm:w-auto">
                     {(qBlock.mirrors || []).map((mirror, mIdx) => {
                       const safeUrl = sanitizeHttpUrl(mirror.url);
+                      const health = safeUrl && activeMirrorHealth ? activeMirrorHealth[safeUrl] : null;
+                      const isDead = Boolean(
+                        health?.dead || (safeUrl && isDownloadTokenExpired(safeUrl))
+                      );
+                      const isInstant = Boolean(
+                        safeUrl &&
+                          !isDead &&
+                          (health
+                            ? health.instant && health.working
+                            : isDirectDownloadUrl(safeUrl, mirror.label))
+                      );
+                      const btnClass = !safeUrl || isDead
+                        ? 'bg-slate-800/80 hover:bg-slate-800 text-slate-400 border border-white/10'
+                        : isInstant
+                          ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold shadow-md shadow-amber-500/20'
+                          : 'bg-emerald-600 hover:bg-emerald-500 text-white';
+
                       return (
                         <a
                           key={mIdx}
                           href={safeUrl || '#'}
                           target={safeUrl ? '_blank' : undefined}
                           rel="noopener noreferrer"
+                          title={
+                            isDead
+                              ? 'Link unavailable or expired'
+                              : isInstant
+                                ? 'Direct instant download starts immediately on click'
+                                : 'Download via mirror server'
+                          }
                           onClick={(e) => {
-                            if (!safeUrl) {
+                            if (!safeUrl || isDead) {
                               e.preventDefault();
-                              setActionError(`Valid download link not added yet for ${qBlock.quality}.`);
+                              setActionError(
+                                isDead
+                                  ? `${mirror.label || 'This link'} appears expired or unavailable. Try another mirror.`
+                                  : `Valid download link not added yet for ${qBlock.quality}.`
+                              );
                               return;
                             }
                             trackMovieDownload(movie.id, movie.title);
                           }}
-                          className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition"
+                          className={`inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-bold transition ${btnClass}`}
                         >
-                          <Download size={14} />
-                          {mirror.label || `Mirror ${mIdx + 1}`}
+                          {isInstant ? (
+                            <Zap size={14} fill="currentColor" />
+                          ) : (
+                            <Download size={14} />
+                          )}
+                          <span>{mirror.label || `Mirror ${mIdx + 1}`}</span>
+                          {isInstant && (
+                            <span className="ml-0.5 px-1.5 py-0.5 rounded bg-black/15 text-[10px] font-extrabold uppercase tracking-wide">
+                              Direct
+                            </span>
+                          )}
+                          {isDead && (
+                            <span className="ml-0.5 text-[10px] font-semibold text-red-300">
+                              (Expired)
+                            </span>
+                          )}
                         </a>
                       );
                     })}

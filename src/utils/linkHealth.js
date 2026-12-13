@@ -5,7 +5,9 @@ const JUNK_URL_RE =
 const JUNK_LABEL_RE =
   /^(?:contact us|about us|privacy policy|dmca|disclaimer|terms(?: & conditions)?)$/i;
 const DIRECT_DOWNLOAD_RE =
-  /\.mkv\b|\.mp4\b|\.avi\b|\.zip\b|r2\.dev|googleusercontent\.com|fffast\.filesdl\.in|pixeldrain\.|aws_amzdlbuket|cloud direct|direct download|10gbps/i;
+  /\.(?:mkv|mp4|avi|zip|webm)(?:$|[?#])|r2\.dev|googleusercontent\.com|fffast\.filesdl\.in|bmf\.filesdl\.in|pixeldrain\.|aws_amzdlbuket\.iwebp\.store|download\d+\.mediafire\.com|cloud direct|direct download|download pixeldrain/i;
+const INTERMEDIATE_HOST_RE =
+  /hubcloud\.|gdflix\.|drivenext\.|new\d*\.filesdl\.|wwa\.fastxyz\.|^(?:https?:\/\/)?(?:www\.)?mediafire\.com\/file\//i;
 const CORS_CHECKABLE_HOST_RE = /r2\.dev|pixeldrain\./i;
 
 function decodeBase64Ascii(str) {
@@ -55,8 +57,30 @@ export function isValidDownloadMirror(mirror, quality = '') {
   return true;
 }
 
+/**
+ * Check whether a mirror triggers a direct instant file download on click
+ * (excluding multi-step intermediate landing pages like HubCloud/GDFLIX/MediaFire web).
+ */
 export function isDirectDownloadUrl(url = '', label = '') {
-  return DIRECT_DOWNLOAD_RE.test(url) || DIRECT_DOWNLOAD_RE.test(label);
+  const cleanUrl = sanitizeHttpUrl(url);
+  if (!cleanUrl) return false;
+  if (INTERMEDIATE_HOST_RE.test(cleanUrl)) return false;
+  if (/login to download|hubcloud|drivenext/i.test(String(label || ''))) return false;
+  return DIRECT_DOWNLOAD_RE.test(cleanUrl) || DIRECT_DOWNLOAD_RE.test(String(label || ''));
+}
+
+export function extractPixeldrainId(url = '') {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    if (!host.includes('pixeldrain.') && !host.includes('aws_amzdlbuket.iwebp.store')) {
+      return '';
+    }
+    const m = parsed.pathname.match(/\/(?:u|file|api\/file)\/([A-Za-z0-9_-]{5,24})/);
+    return m ? m[1] : '';
+  } catch {
+    return '';
+  }
 }
 
 /**
@@ -163,9 +187,21 @@ export async function probeMovieDirectLinks(movie) {
 
   await Promise.all(
     sample.map(async (url) => {
+      const pdId = extractPixeldrainId(url);
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 3500);
       try {
+        if (pdId) {
+          const res = await fetch(`https://pixeldrain.dev/api/file/${pdId}/info`, {
+            signal: controller.signal,
+          });
+          const data = res.ok ? await res.json().catch(() => null) : null;
+          if (data?.success === true) verifiedWorking++;
+          else if (res.status === 404 || res.status === 410 || data?.success === false) {
+            verifiedBroken++;
+          }
+          return;
+        }
         const res = await fetch(url, { method: 'HEAD', signal: controller.signal });
         if (res.ok) verifiedWorking++;
         else if (res.status === 403 || res.status === 404 || res.status === 410) {
@@ -182,3 +218,106 @@ export async function probeMovieDirectLinks(movie) {
   return { verifiedWorking, verifiedBroken };
 }
 
+/**
+ * Verify per-mirror direct instant download status for MovieDetailPage UI.
+ * Uses:
+ * 1) Static protocol, token expiry, and host classification
+ * 2) Pixeldrain public CORS API (`pixeldrain.dev/api/file/<id>/info`)
+ * 3) Serverless `/api/check-links` endpoint on Netlify when deployed (handles r2.dev, filesdl, mediafire CDN)
+ */
+export async function verifyInstantDownloadMirrors(downloads = []) {
+  const results = {};
+  const directCandidates = [];
+
+  for (const q of downloads || []) {
+    for (const m of q?.mirrors || []) {
+      const url = sanitizeHttpUrl(m?.url || '');
+      if (!url) continue;
+      if (!isValidDownloadMirror({ ...m, url }, q?.quality)) {
+        results[url] = { instant: false, working: false, dead: true };
+        continue;
+      }
+      const instantCandidate = isDirectDownloadUrl(url, m?.label);
+      results[url] = {
+        instant: instantCandidate,
+        working: true,
+        verified: false,
+        dead: false,
+      };
+      if (instantCandidate) {
+        directCandidates.push(url);
+      }
+    }
+  }
+
+  if (directCandidates.length === 0) return results;
+
+  // 1. Live-verify Pixeldrain / aws_amzdlbuket mirrors directly in browser (CORS: *)
+  const remainingForProxy = [];
+  const pdChecks = [];
+  for (const url of directCandidates) {
+    const pdId = extractPixeldrainId(url);
+    if (pdId) {
+      pdChecks.push(
+        (async () => {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 4000);
+          try {
+            const res = await fetch(`https://pixeldrain.dev/api/file/${pdId}/info`, {
+              signal: controller.signal,
+            });
+            const data = res.ok ? await res.json().catch(() => null) : null;
+            if (data?.success === true) {
+              results[url] = { instant: true, working: true, verified: true, dead: false };
+            } else if (res.status === 404 || res.status === 410 || data?.success === false) {
+              results[url] = { instant: false, working: false, verified: true, dead: true };
+            }
+          } catch {
+            // Keep candidate status on transient network failure
+          } finally {
+            clearTimeout(timer);
+          }
+        })()
+      );
+    } else {
+      remainingForProxy.push(url);
+    }
+  }
+
+  await Promise.allSettled(pdChecks);
+
+  // 2. Live-verify non-CORS direct mirrors via /api/check-links when running on Netlify
+  if (remainingForProxy.length > 0 && typeof window !== 'undefined') {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await fetch('/api/check-links', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ urls: remainingForProxy.slice(0, 15) }),
+        signal: controller.signal,
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
+        const data = await res.json();
+        const map = data?.results || {};
+        for (const [u, status] of Object.entries(map)) {
+          if (!results[u] || !status) continue;
+          if (status.dead) {
+            results[u] = { instant: false, working: false, verified: true, dead: true };
+          } else if (status.working && status.instant) {
+            results[u] = { instant: true, working: true, verified: true, dead: false };
+          } else if (status.working && !status.instant) {
+            results[u] = { instant: false, working: true, verified: true, dead: false };
+          }
+        }
+      }
+    } catch {
+      // Static-only host or local vite dev — keep direct-candidate classification
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return results;
+}

@@ -5,7 +5,12 @@ const TMDB_BASE_URL =
 const TMDB_IMAGE_BASE = 'https://image.tmdb.org/t/p';
 
 export function getTmdbApiKey() {
-  return import.meta.env?.VITE_TMDB_API_KEY?.trim() || '';
+  const viteKey = import.meta.env?.VITE_TMDB_API_KEY?.trim() || '';
+  if (viteKey) return viteKey;
+  if (typeof process !== 'undefined' && process.env?.VITE_TMDB_API_KEY) {
+    return process.env.VITE_TMDB_API_KEY.trim();
+  }
+  return '';
 }
 
 export function hasTmdbKey() {
@@ -17,6 +22,8 @@ export function getImageUrl(path, size = 'w500') {
   if (path.startsWith('http')) return path;
   return `${TMDB_IMAGE_BASE}/${size}${path}`;
 }
+
+let memoryOfflineUntil = 0;
 
 async function tmdbFetch(endpoint, params = {}, options = {}) {
   const apiKey = getTmdbApiKey();
@@ -39,10 +46,11 @@ async function tmdbFetch(endpoint, params = {}, options = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-  const offlineUntil =
+  const storageOfflineUntil =
     typeof sessionStorage !== 'undefined'
       ? Number(sessionStorage.getItem('tmdb_offline_until') || 0)
       : 0;
+  const offlineUntil = Math.max(memoryOfflineUntil, storageOfflineUntil);
   if (!bypassOfflineCache && Date.now() < offlineUntil) {
     clearTimeout(timer);
     const cachedErr = new Error('TMDB unreachable on this network. Using fast Wikipedia posters + demo catalog.');
@@ -59,8 +67,9 @@ async function tmdbFetch(endpoint, params = {}, options = {}) {
     return await res.json();
   } catch (err) {
     if (err.name === 'AbortError' || err instanceof TypeError) {
+      memoryOfflineUntil = Date.now() + 120000;
       if (typeof sessionStorage !== 'undefined') {
-        sessionStorage.setItem('tmdb_offline_until', String(Date.now() + 120000));
+        sessionStorage.setItem('tmdb_offline_until', String(memoryOfflineUntil));
       }
       const netErr = new Error(
         'Cannot reach api.themoviedb.org (network timeout or ISP block). Showing fast Wikipedia posters + demo catalog.'
