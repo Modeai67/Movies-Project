@@ -28,12 +28,11 @@ import {
 } from 'lucide-react';
 import { DetailSkeleton } from '../components/Skeletons';
 import { useAuth } from '../context/AuthContext';
-import { findCatalogMovieById } from '../data/catalogMovies';
 import { rtdb } from '../firebase';
 import { trackMovieDownload, trackMovieView } from '../services/analyticsTracker';
+import { subscribeFastestMovieById } from '../services/movieDataSource';
 import { resolveOnlineMovieMeta } from '../services/ratingEnricher';
-import { fetchMovieDetail, fetchMovieExtrasByTitle, getImageUrl } from '../services/tmdb';
-import { fetchMovieByIdFromTurso } from '../services/tursoBackup';
+import { fetchMovieExtrasByTitle, getImageUrl } from '../services/tmdb';
 import { fetchWikiMovieExtras, usePreferredPoster } from '../services/wikiPoster';
 import {
   isDirectDownloadUrl,
@@ -103,55 +102,24 @@ export default function MovieDetailPage() {
     setLoading(true);
     setError('');
 
-    const loadFallbackMovie = async () => {
-      try {
-        const localMatch = await findCatalogMovieById(id);
-        if (localMatch) {
-          if (!cancelled) setMovie(localMatch);
-          return;
+    const unsub = subscribeFastestMovieById(id, {
+      onMovie: (m) => {
+        if (!cancelled) {
+          setMovie(m);
+          setLoading(false);
         }
-        const tursoMovie = await fetchMovieByIdFromTurso(id).catch(() => null);
-        if (tursoMovie) {
-          if (!cancelled) setMovie(tursoMovie);
-          return;
-        }
-        const data = await fetchMovieDetail(id);
-        if (!cancelled) setMovie(data);
-      } catch (err) {
-        if (!cancelled) setError(err.message || 'Could not load movie details.');
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    };
-
-    if (!rtdb) {
-      loadFallbackMovie();
-      return () => {
-        cancelled = true;
-      };
-    }
-
-    const customRef = ref(rtdb, `custom_movies/${id}`);
-    const unsubCustom = onValue(
-      customRef,
-      async (snap) => {
-        if (snap.exists()) {
-          if (!cancelled) {
-            setMovie({ id, ...snap.val() });
-            setLoading(false);
-          }
-          return;
-        }
-        await loadFallbackMovie();
       },
-      async () => {
-        await loadFallbackMovie();
-      }
-    );
+      onError: (msg) => {
+        if (!cancelled) setError(msg);
+      },
+      onFinished: () => {
+        if (!cancelled) setLoading(false);
+      },
+    });
 
     return () => {
       cancelled = true;
-      unsubCustom();
+      unsub();
     };
   }, [id]);
 

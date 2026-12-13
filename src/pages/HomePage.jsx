@@ -22,8 +22,8 @@ import {
   fetchLiveOnlineFeeds,
   matchOnlineItemsToCatalog,
 } from '../services/liveCatalogFeeds';
+import { subscribeFastestMoviesFeed } from '../services/movieDataSource';
 import { hasTmdbKey } from '../services/tmdb';
-import { fetchMoviesFromTurso } from '../services/tursoBackup';
 import { usePreferredPoster } from '../services/wikiPoster';
 
 const PAGE_SIZE = 20;
@@ -139,42 +139,10 @@ export default function HomePage() {
   }, []);
 
   useEffect(() => {
-    if (!rtdb) return undefined;
-    let firebaseResponded = false;
-    const fallbackTimer = setTimeout(async () => {
-      if (!firebaseResponded) {
-        const tursoList = await fetchMoviesFromTurso().catch(() => []);
-        if (tursoList.length > 0) setRemoteMovies(tursoList);
-      }
-    }, 3500);
-
-    const unsub = onValue(
-      ref(rtdb, 'custom_movies'),
-      async (snap) => {
-        firebaseResponded = true;
-        clearTimeout(fallbackTimer);
-        const data = snap.val() || {};
-        const list = Object.entries(data)
-          .map(([id, val]) => ({ id, ...val }))
-          .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-        if (list.length > 0) {
-          setRemoteMovies(list);
-        } else {
-          const tursoList = await fetchMoviesFromTurso().catch(() => []);
-          if (tursoList.length > 0) setRemoteMovies(tursoList);
-        }
-      },
-      async () => {
-        firebaseResponded = true;
-        clearTimeout(fallbackTimer);
-        const tursoList = await fetchMoviesFromTurso().catch(() => []);
-        if (tursoList.length > 0) setRemoteMovies(tursoList);
-      }
-    );
-    return () => {
-      clearTimeout(fallbackTimer);
-      unsub();
-    };
+    return subscribeFastestMoviesFeed({
+      includeDrafts: false,
+      onMovies: (list) => setRemoteMovies(list),
+    });
   }, []);
 
   const customMovies = useMemo(

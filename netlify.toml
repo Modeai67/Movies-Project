@@ -6,6 +6,11 @@
   directory = "netlify/functions"
 
 [[redirects]]
+  from = "/api/turso"
+  to = "/.netlify/functions/turso"
+  status = 200
+
+[[redirects]]
   from = "/api/check-links"
   to = "/.netlify/functions/check-links"
   status = 200

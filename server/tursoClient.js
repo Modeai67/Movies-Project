@@ -1,7 +1,9 @@
 /**
- * Server-only Turso HTTP SQL helper (used by CLI scripts and optional serverless proxy).
+ * Server-only Turso HTTP SQL helper (used by CLI scripts and serverless proxies).
  * Never import this file in client browser bundles.
  */
+
+let schemaEnsured = false;
 
 function toArg(val) {
   if (val === null || val === undefined) return { type: 'null' };
@@ -51,7 +53,17 @@ export async function tursoExecuteServer(statements, env = process.env) {
   return res.json();
 }
 
-export async function ensureTursoServerSchema(env = process.env) {
+const EXTRA_COLUMNS = [
+  'imdb_id TEXT',
+  'rating_source TEXT',
+  'vote_count INTEGER DEFAULT 0',
+  'screenshots_json TEXT',
+  'featured INTEGER DEFAULT 0',
+  "status TEXT DEFAULT 'published'",
+];
+
+export async function ensureTursoServerSchema(env = process.env, forceCheck = false) {
+  if (schemaEnsured && !forceCheck) return;
   await tursoExecuteServer(
     [
       {
@@ -72,9 +84,18 @@ export async function ensureTursoServerSchema(env = process.env) {
           trailer_url TEXT,
           overview TEXT,
           downloads_json TEXT,
+          imdb_id TEXT,
+          rating_source TEXT,
+          vote_count INTEGER DEFAULT 0,
+          screenshots_json TEXT,
+          featured INTEGER DEFAULT 0,
+          status TEXT DEFAULT 'published',
           created_at INTEGER,
           updated_at INTEGER
         )`,
+      },
+      {
+        sql: 'CREATE INDEX IF NOT EXISTS idx_custom_movies_created ON custom_movies(created_at DESC)',
       },
       {
         sql: `CREATE TABLE IF NOT EXISTS analytics_daily (
@@ -88,6 +109,14 @@ export async function ensureTursoServerSchema(env = process.env) {
     ],
     env
   );
+
+  // Safely migrate any pre-existing custom_movies tables created with earlier columns
+  await Promise.allSettled(
+    EXTRA_COLUMNS.map((colDef) =>
+      tursoExecuteServer([{ sql: `ALTER TABLE custom_movies ADD COLUMN ${colDef}` }], env)
+    )
+  );
+  schemaEnsured = true;
 }
 
 export function buildMovieUpsertStmt(movie) {
@@ -95,8 +124,9 @@ export function buildMovieUpsertStmt(movie) {
     sql: `INSERT OR REPLACE INTO custom_movies (
       id, title, year, release_date, category, genres_json, runtime,
       vote_average, audio, director, cast_json, poster_path, backdrop_path,
-      trailer_url, overview, downloads_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      trailer_url, overview, downloads_json, imdb_id, rating_source,
+      vote_count, screenshots_json, featured, status, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     args: [
       String(movie.id),
       String(movie.title || '').slice(0, 250),
@@ -114,6 +144,12 @@ export function buildMovieUpsertStmt(movie) {
       String(movie.trailerUrl || '').slice(0, 500),
       String(movie.overview || '').slice(0, 4000),
       JSON.stringify(Array.isArray(movie.downloads) ? movie.downloads : []),
+      String(movie.imdb_id || '').slice(0, 32),
+      String(movie.ratingSource || '').slice(0, 40),
+      Number(movie.vote_count) || 0,
+      JSON.stringify(Array.isArray(movie.screenshots) ? movie.screenshots : []),
+      movie.featured ? 1 : 0,
+      movie.status === 'draft' ? 'draft' : 'published',
       Number(movie.createdAt) || Date.now(),
       Number(movie.updatedAt) || Date.now(),
     ],
@@ -136,18 +172,23 @@ export function parseTursoMovieRow(cols, row) {
     category: obj.category,
     genres: JSON.parse(obj.genres_json || '[]'),
     runtime: obj.runtime,
-    vote_average: obj.vote_average,
+    vote_average: obj.vote_average || 0,
     audio: obj.audio,
     director: obj.director,
     castNames: JSON.parse(obj.cast_json || '[]'),
     poster_path: obj.poster_path,
     backdrop_path: obj.backdrop_path,
-    trailerUrl: obj.trailer_url,
+    trailerUrl: obj.trailer_url || '',
     overview: obj.overview,
     downloads: JSON.parse(obj.downloads_json || '[]'),
+    imdb_id: obj.imdb_id || '',
+    ratingSource: obj.rating_source || '',
+    vote_count: Number(obj.vote_count || 0),
+    screenshots: JSON.parse(obj.screenshots_json || '[]'),
+    featured: Boolean(obj.featured),
+    status: obj.status === 'draft' ? 'draft' : 'published',
     createdAt: obj.created_at,
     updatedAt: obj.updated_at,
     sourceDb: 'turso',
   };
 }
-

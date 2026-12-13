@@ -40,13 +40,17 @@ import { DEFAULT_CATEGORIES, mergeCategories } from '../data/categories';
 import { rtdb } from '../firebase';
 import { getTodayKey } from '../services/analyticsTracker';
 import {
+  isRtdbHealthyNow,
+  markRtdbDegraded,
+  subscribeFastestMoviesFeed,
+} from '../services/movieDataSource';
+import {
   enrichMoviesWithRatings,
   resolveOnlineMovieMeta,
 } from '../services/ratingEnricher';
 import {
   deleteMovieFromTurso,
-  fetchMoviesFromTurso,
-  isTursoConfigured,
+  probeTursoAvailability,
   syncMovieToTurso,
   syncMoviesBatchToTurso,
 } from '../services/tursoBackup';
@@ -77,16 +81,75 @@ const hasDownloadDiff = (listA = [], listB = []) =>
 
 const deleteMovieIdsInBatches = async (ids, onProgress) => {
   const batchSize = 25;
+  let rtdbSuccess = 0;
+  let tursoSuccess = 0;
+  let rtdbFailed = false;
+  let lastError = null;
+  const tursoReady = await probeTursoAvailability().catch(() => false);
+
   for (let i = 0; i < ids.length; i += batchSize) {
     const batch = ids.slice(i, i + batchSize);
     await Promise.all(
       batch.map(async (id) => {
-        await remove(ref(rtdb, `custom_movies/${id}`));
-        await deleteMovieFromTurso(id).catch(() => {});
+        if (isRtdbHealthyNow()) {
+          try {
+            await remove(ref(rtdb, `custom_movies/${id}`));
+            rtdbSuccess++;
+          } catch (err) {
+            markRtdbDegraded();
+            rtdbFailed = true;
+            lastError = err;
+          }
+        } else {
+          rtdbFailed = true;
+        }
+        if (tursoReady) {
+          const ok = await deleteMovieFromTurso(id).catch(() => false);
+          if (ok) tursoSuccess++;
+        }
       })
     );
     if (onProgress) onProgress(Math.min(i + batch.length, ids.length), ids.length);
   }
+
+  if (ids.length > 0 && rtdbSuccess === 0 && tursoSuccess === 0 && lastError) {
+    throw lastError;
+  }
+  return { rtdbSuccess, tursoSuccess, rtdbFailed };
+};
+
+const writeSingleMovieWithFailover = async (
+  movieId,
+  fullMovie,
+  { isNew = false, patch = null } = {}
+) => {
+  let rtdbOk = false;
+  let lastError = null;
+
+  if (isRtdbHealthyNow()) {
+    try {
+      const targetRef = ref(rtdb, `custom_movies/${movieId}`);
+      if (isNew || !patch) {
+        await set(targetRef, fullMovie);
+      } else {
+        await update(targetRef, patch);
+      }
+      rtdbOk = true;
+    } catch (err) {
+      markRtdbDegraded();
+      lastError = err;
+    }
+  }
+
+  const tursoReady = await probeTursoAvailability().catch(() => false);
+  const tursoOk = tursoReady
+    ? await syncMovieToTurso(fullMovie).catch(() => false)
+    : false;
+
+  if (!rtdbOk && !tursoOk) {
+    throw lastError || new Error('Failed to save movie to Firebase and Turso.');
+  }
+  return { rtdbOk, tursoOk };
 };
 
 const createEmptyQuality = (quality = '720p', size = '1.1 GB') => ({
@@ -151,6 +214,8 @@ export default function AdminPage() {
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [copiedUid, setCopiedUid] = useState(false);
+  const [tursoReady, setTursoReady] = useState(null);
+  const [activeMoviesSource, setActiveMoviesSource] = useState('');
 
   // Sub-admin grant form
   const [newAdminUid, setNewAdminUid] = useState('');
@@ -204,31 +269,23 @@ export default function AdminPage() {
   }, []);
 
   useEffect(() => {
-    if (!user || !isActiveAdmin || !rtdb) return undefined;
-
-    const unsubMovies = onValue(
-      ref(rtdb, 'custom_movies'),
-      async (snap) => {
-        const data = snap.val() || {};
-        const list = Object.entries(data)
-          .map(([id, val]) => ({ id, ...val }))
-          .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-        if (list.length > 0) {
-          setMoviesList(list);
-        } else {
-          const backup = await fetchMoviesFromTurso().catch(() => []);
-          setMoviesList(backup);
-        }
-      },
-      async () => {
-        const backup = await fetchMoviesFromTurso().catch(() => []);
-        if (backup.length > 0) setMoviesList(backup);
-      }
-    );
-
+    let mounted = true;
+    probeTursoAvailability().then((ok) => {
+      if (mounted) setTursoReady(Boolean(ok));
+    });
     return () => {
-      unsubMovies();
+      mounted = false;
     };
+  }, []);
+
+  useEffect(() => {
+    if (!user || !isActiveAdmin) return undefined;
+
+    return subscribeFastestMoviesFeed({
+      includeDrafts: true,
+      onMovies: (list) => setMoviesList(list),
+      onSourceChange: (src) => setActiveMoviesSource(src),
+    });
   }, [user, isActiveAdmin]);
 
   useEffect(() => {
@@ -597,7 +654,7 @@ export default function AdminPage() {
   };
 
   const logAdminAction = async (action, target) => {
-    if (!user) return;
+    if (!user || !isRtdbHealthyNow()) return;
     try {
       await push(ref(rtdb, 'admin_logs'), {
         actorUid: user.uid,
@@ -613,6 +670,26 @@ export default function AdminPage() {
     } catch {
       // Non-fatal
     }
+  };
+
+  const upsertLocalMovies = (items = []) => {
+    if (!Array.isArray(items) || items.length === 0) return;
+    const incomingMap = new Map(items.map((item) => [String(item.id), item]));
+    setMoviesList((prev) => {
+      const next = prev.map((m) => incomingMap.get(String(m.id)) || m);
+      for (const [id, movie] of incomingMap.entries()) {
+        if (!prev.some((p) => String(p.id) === id)) {
+          next.unshift(movie);
+        }
+      }
+      return next.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    });
+  };
+
+  const removeLocalMovieIds = (ids = []) => {
+    if (!Array.isArray(ids) || ids.length === 0) return;
+    const removedSet = new Set(ids.map(String));
+    setMoviesList((prev) => prev.filter((m) => !removedSet.has(String(m.id))));
   };
 
   const buildFormFromMovie = (m, asCopy = false) => ({
@@ -740,10 +817,21 @@ export default function AdminPage() {
           setSaving(false);
           return;
         }
-        await update(ref(rtdb, `custom_movies/${editingMovieId}`), payload);
-        await syncMovieToTurso({ id: editingMovieId, ...payload }).catch(() => {});
+        const prevEntry =
+          moviesList.find((m) => String(m.id) === String(editingMovieId)) || {};
+        const fullEdited = { ...prevEntry, ...payload, id: editingMovieId };
+        const { rtdbOk, tursoOk } = await writeSingleMovieWithFailover(
+          editingMovieId,
+          fullEdited,
+          { patch: payload }
+        );
+        if (!rtdbOk && tursoOk) upsertLocalMovies([fullEdited]);
         await logAdminAction('Edited Movie', payload.title);
-        setStatusMsg(`Updated "${payload.title}"${ratingNote} in Firebase!`);
+        setStatusMsg(
+          !rtdbOk
+            ? `Updated "${payload.title}"${ratingNote} in Turso (Firebase failover)!`
+            : `Updated "${payload.title}"${ratingNote}${tursoOk ? ' (Firebase + Turso)' : ' in Firebase'}!`
+        );
         setEditingMovieId(null);
       } else {
         if (!adminPermissions.canAddMovies) {
@@ -761,27 +849,41 @@ export default function AdminPage() {
             setSaving(false);
             return;
           }
-          await update(ref(rtdb, `custom_movies/${existingByKey.id}`), {
-            ...payload,
-            id: existingByKey.id,
-          });
-          await syncMovieToTurso({ ...existingByKey, ...payload }).catch(() => {});
+          const fullUpdated = { ...existingByKey, ...payload, id: existingByKey.id };
+          const { rtdbOk, tursoOk } = await writeSingleMovieWithFailover(
+            existingByKey.id,
+            fullUpdated,
+            { patch: { ...payload, id: existingByKey.id } }
+          );
+          if (!rtdbOk && tursoOk) upsertLocalMovies([fullUpdated]);
           await logAdminAction('Updated Existing Movie (Deduplicated)', payload.title);
           setStatusMsg(
-            `"${payload.title}" already existed — updated existing entry${ratingNote} instead of creating a duplicate!`
+            `"${payload.title}" already existed — updated existing entry${ratingNote}${
+              !rtdbOk ? ' in Turso (Firebase failover)' : tursoOk ? ' (Firebase + Turso)' : ''
+            } instead of creating a duplicate!`
           );
         } else {
-          const newRef = push(ref(rtdb, 'custom_movies'));
+          const newId = rtdb
+            ? push(ref(rtdb, 'custom_movies')).key
+            : `turso_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
           const fullMovie = {
             ...payload,
-            id: newRef.key,
+            id: newId,
             createdBy: user.uid,
             createdAt: Date.now(),
           };
-          await set(newRef, fullMovie);
-          await syncMovieToTurso(fullMovie).catch(() => {});
+          const { rtdbOk, tursoOk } = await writeSingleMovieWithFailover(
+            newId,
+            fullMovie,
+            { isNew: true }
+          );
+          if (!rtdbOk && tursoOk) upsertLocalMovies([fullMovie]);
           await logAdminAction('Published Movie', payload.title);
-          setStatusMsg(`Published "${payload.title}"${ratingNote} live to Firebase!`);
+          setStatusMsg(
+            !rtdbOk
+              ? `Published "${payload.title}"${ratingNote} to Turso (Firebase failover)!`
+              : `Published "${payload.title}"${ratingNote}${tursoOk ? ' (Firebase + Turso)' : ' live to Firebase'}!`
+          );
         }
       }
       setMovieForm({
@@ -822,16 +924,23 @@ export default function AdminPage() {
     }
     try {
       const nextVal = !m.featured;
-      await update(ref(rtdb, `custom_movies/${m.id}`), {
+      const patch = {
         featured: nextVal,
         updatedBy: user.uid,
         updatedAt: Date.now(),
-      });
+      };
+      const fullMovie = { ...m, ...patch };
+      const { rtdbOk, tursoOk } = await writeSingleMovieWithFailover(
+        m.id,
+        fullMovie,
+        { patch }
+      );
+      if (!rtdbOk && tursoOk) upsertLocalMovies([fullMovie]);
       await logAdminAction(nextVal ? 'Featured Movie' : 'Unfeatured Movie', m.title);
       setStatusMsg(
         nextVal
-          ? `"${m.title}" pinned as Featured Hero!`
-          : `Removed Featured flag from "${m.title}".`
+          ? `"${m.title}" pinned as Featured Hero!${!rtdbOk ? ' (Turso failover)' : ''}`
+          : `Removed Featured flag from "${m.title}".${!rtdbOk ? ' (Turso failover)' : ''}`
       );
     } catch (err) {
       setErrorMsg(err.message || 'Failed to update featured flag.');
@@ -844,11 +953,15 @@ export default function AdminPage() {
       return;
     }
     try {
-      await remove(ref(rtdb, `custom_movies/${movieId}`));
-      await deleteMovieFromTurso(movieId).catch(() => {});
+      const { rtdbFailed, tursoSuccess } = await deleteMovieIdsInBatches([movieId]);
+      if (rtdbFailed && tursoSuccess > 0) removeLocalMovieIds([movieId]);
       await logAdminAction('Deleted Movie', title);
       setSelectedMovieIds((prev) => prev.filter((id) => id !== movieId));
-      setStatusMsg(`Deleted "${title}" from Firebase${isTursoConfigured() ? ' + Turso' : ''}.`);
+      setStatusMsg(
+        rtdbFailed
+          ? `Deleted "${title}" from Turso (Firebase failover).`
+          : `Deleted "${title}" from Firebase${tursoSuccess > 0 ? ' + Turso' : ''}.`
+      );
     } catch (err) {
       setErrorMsg(err.message || 'Failed to delete movie.');
     }
@@ -887,17 +1000,53 @@ export default function AdminPage() {
           selectedMovieIds.includes(m.id) &&
           adminPermissions.canAccessCategory(m.category)
       );
-      await Promise.all(
-        movable.map((m) =>
-          update(ref(rtdb, `custom_movies/${m.id}`), {
-            category: targetCat,
-            updatedBy: user.uid,
-            updatedAt: Date.now(),
-          })
-        )
-      );
+      const now = Date.now();
+      const updatedMovable = movable.map((m) => ({
+        ...m,
+        category: targetCat,
+        updatedBy: user.uid,
+        updatedAt: now,
+      }));
+
+      let rtdbOk = false;
+      let lastError = null;
+      if (isRtdbHealthyNow()) {
+        try {
+          for (let i = 0; i < movable.length; i += 25) {
+            const chunk = movable.slice(i, i + 25);
+            await Promise.all(
+              chunk.map((m) =>
+                update(ref(rtdb, `custom_movies/${m.id}`), {
+                  category: targetCat,
+                  updatedBy: user.uid,
+                  updatedAt: now,
+                })
+              )
+            );
+          }
+          rtdbOk = true;
+        } catch (err) {
+          markRtdbDegraded();
+          lastError = err;
+        }
+      }
+
+      const tursoAvailable = await probeTursoAvailability().catch(() => false);
+      const tursoOk = tursoAvailable
+        ? await syncMoviesBatchToTurso(updatedMovable).catch(() => false)
+        : false;
+
+      if (!rtdbOk && !tursoOk) {
+        throw lastError || new Error('Bulk category move failed.');
+      }
+      if (!rtdbOk && tursoOk) upsertLocalMovies(updatedMovable);
+
       await logAdminAction(`Bulk Moved to ${targetCat}`, `${movable.length} movies`);
-      setStatusMsg(`Moved ${movable.length} movies to "${targetCat}".`);
+      setStatusMsg(
+        !rtdbOk
+          ? `Moved ${movable.length} movies to "${targetCat}" in Turso (Firebase failover).`
+          : `Moved ${movable.length} movies to "${targetCat}"${tursoOk ? ' (Firebase + Turso)' : ''}.`
+      );
       setSelectedMovieIds([]);
     } catch (err) {
       setErrorMsg(err.message || 'Bulk category move failed.');
@@ -924,14 +1073,18 @@ export default function AdminPage() {
     setErrorMsg('');
     setStatusMsg('');
     try {
-      for (let i = 0; i < deletable.length; i += 10) {
-        const batch = deletable.slice(i, i + 10);
-        await Promise.all(
-          batch.map((m) => remove(ref(rtdb, `custom_movies/${m.id}`)))
-        );
-      }
+      const deletableIds = deletable.map((m) => m.id);
+      const { rtdbFailed, tursoSuccess } = await deleteMovieIdsInBatches(
+        deletableIds,
+        (done, total) => setStatusMsg(`Deleting movies: ${done} / ${total}...`)
+      );
+      if (rtdbFailed && tursoSuccess > 0) removeLocalMovieIds(deletableIds);
       await logAdminAction('Bulk Deleted Movies', `${deletable.length} movies`);
-      setStatusMsg(`Deleted ${deletable.length} movies from Firebase.`);
+      setStatusMsg(
+        rtdbFailed
+          ? `Deleted ${deletable.length} movies from Turso (Firebase failover).`
+          : `Deleted ${deletable.length} movies from Firebase${tursoSuccess > 0 ? ' + Turso' : ''}.`
+      );
       setSelectedMovieIds([]);
     } catch (err) {
       setErrorMsg(err.message || 'Bulk delete failed.');
@@ -1057,22 +1210,57 @@ export default function AdminPage() {
     }
 
     const batchSize = 25;
-    for (let i = 0; i < finalToWrite.length; i += batchSize) {
-      const batch = finalToWrite.slice(i, i + batchSize);
-      await Promise.all(
-        batch.map((movie) =>
-          set(ref(rtdb, `custom_movies/${movie.id}`), movie)
-        )
-      );
-      const done = Math.min(i + batch.length, finalToWrite.length);
-      setStatusMsg(`Syncing ${done} / ${finalToWrite.length} new/updated movies to Firebase...`);
+    let rtdbSavedCount = 0;
+    let rtdbFailed = false;
+    let lastRtdbError = null;
+
+    if (finalToWrite.length > 0 && isRtdbHealthyNow()) {
+      for (let i = 0; i < finalToWrite.length; i += batchSize) {
+        const batch = finalToWrite.slice(i, i + batchSize);
+        try {
+          await Promise.all(
+            batch.map((movie) => set(ref(rtdb, `custom_movies/${movie.id}`), movie))
+          );
+          rtdbSavedCount += batch.length;
+          setStatusMsg(
+            `Syncing ${rtdbSavedCount} / ${finalToWrite.length} new/updated movies to Firebase...`
+          );
+        } catch (err) {
+          markRtdbDegraded();
+          rtdbFailed = true;
+          lastRtdbError = err;
+          break;
+        }
+      }
+    } else if (finalToWrite.length > 0) {
+      rtdbFailed = true;
     }
 
-    await deleteMovieIdsInBatches(staleIdsToDelete);
+    const tursoReadyNow = await probeTursoAvailability().catch(() => false);
+    let tursoSynced = false;
+    if (tursoReadyNow && finalToWrite.length > 0) {
+      tursoSynced = await syncMoviesBatchToTurso(finalToWrite, (done, total) => {
+        setStatusMsg(
+          rtdbFailed
+            ? `Firebase limit/offline — failover saving ${done} / ${total} movies to Turso...`
+            : `Mirroring ${done} / ${total} new/updated movies to Turso...`
+        );
+      }).catch(() => false);
+    }
+
+    if (finalToWrite.length > 0 && rtdbSavedCount === 0 && !tursoSynced) {
+      throw lastRtdbError || new Error('Failed to sync movies to Firebase and Turso.');
+    }
+
+    const deleteRes = await deleteMovieIdsInBatches(staleIdsToDelete);
+    if (rtdbFailed && tursoSynced) upsertLocalMovies(finalToWrite);
+    if (deleteRes.rtdbFailed && deleteRes.tursoSuccess > 0) {
+      removeLocalMovieIds(staleIdsToDelete);
+    }
 
     await logAdminAction(
       actionLabel,
-      `+${addedCount} new, ${updatedCount} updated, ${skippedCount} skipped, ${autoRatedCount} auto-rated, ${staleIdsToDelete.length} replaced`
+      `+${addedCount} new, ${updatedCount} updated, ${skippedCount} skipped, ${autoRatedCount} auto-rated, ${staleIdsToDelete.length} replaced${rtdbFailed ? ' (Turso failover)' : ''}`
     );
     return {
       addedCount,
@@ -1080,6 +1268,8 @@ export default function AdminPage() {
       skippedCount,
       autoRatedCount,
       cleanedCount: staleIdsToDelete.length,
+      rtdbFailed,
+      tursoSynced,
     };
   };
 
@@ -1188,17 +1378,22 @@ export default function AdminPage() {
         return;
       }
 
-      await deleteMovieIdsInBatches(
+      const { rtdbFailed, tursoSuccess } = await deleteMovieIdsInBatches(
         deletable.map((m) => m.id),
         (done, total) => setStatusMsg(`Cleaning duplicates: ${done} / ${total}...`)
       );
+      if (rtdbFailed && tursoSuccess > 0) {
+        removeLocalMovieIds(deletable.map((m) => m.id));
+      }
 
       await logAdminAction(
         'Cleaned Duplicate Movies',
         `${deletable.length} removed (${noLinksOrBrokenCount} no-link/broken, ${redundantWorkingCount} redundant)`
       );
       setStatusMsg(
-        `Removed ${deletable.length} duplicates (${noLinksOrBrokenCount} without working links). Working-link movies were kept!`
+        `Removed ${deletable.length} duplicates (${noLinksOrBrokenCount} without working links)${
+          rtdbFailed ? ' via Turso failover' : ''
+        }. Working-link movies were kept!`
       );
     } catch (err) {
       setErrorMsg(err.message || 'Failed to clean duplicates.');
@@ -1232,8 +1427,13 @@ export default function AdminPage() {
           ? `Synced ${movieCategoryFilter} Catalog to Firebase`
           : 'Synced Local Catalog to Firebase'
       );
+      const targetDesc = summary.rtdbFailed
+        ? 'Turso Failover'
+        : summary.tursoSynced
+        ? 'Firebase + Turso'
+        : 'Firebase';
       setStatusMsg(
-        `Firebase Sync Complete: ${summary.addedCount} added, ${summary.updatedCount} updated, ${summary.skippedCount} already up-to-date${
+        `${targetDesc} Sync Complete: ${summary.addedCount} added, ${summary.updatedCount} updated, ${summary.skippedCount} already up-to-date${
           summary.autoRatedCount > 0 ? `, ${summary.autoRatedCount} auto-rated` : ''
         }${summary.cleanedCount > 0 ? `, ${summary.cleanedCount} old duplicates replaced` : ''}!`
       );
@@ -1382,10 +1582,15 @@ export default function AdminPage() {
     setErrorMsg('');
     setStatusMsg('');
     let updatedCount = 0;
+    let rtdbFailedAny = false;
+    let tursoSavedAny = false;
     try {
+      const tursoReadyNow = await probeTursoAvailability().catch(() => false);
       const batchSize = 15;
       for (let i = 0; i < targets.length; i += batchSize) {
         const batch = targets.slice(i, i + batchSize);
+        const patchedBatch = [];
+
         await Promise.all(
           batch.map(async (m) => {
             const meta = await resolveOnlineMovieMeta({
@@ -1405,18 +1610,54 @@ export default function AdminPage() {
             if (meta.trailerKey && !m.trailerUrl) patch.trailerUrl = meta.trailerKey;
             if (Object.keys(patch).length > 0) {
               patch.updatedAt = Date.now();
-              await set(ref(rtdb, `custom_movies/${m.id}`), { ...m, ...patch });
+              patchedBatch.push({ ...m, ...patch });
             }
           })
         );
+
+        if (patchedBatch.length > 0) {
+          let batchRtdbOk = false;
+          let lastErr = null;
+          if (isRtdbHealthyNow()) {
+            try {
+              await Promise.all(
+                patchedBatch.map((movie) =>
+                  set(ref(rtdb, `custom_movies/${movie.id}`), movie)
+                )
+              );
+              batchRtdbOk = true;
+            } catch (err) {
+              markRtdbDegraded();
+              rtdbFailedAny = true;
+              lastErr = err;
+            }
+          } else {
+            rtdbFailedAny = true;
+          }
+
+          const batchTursoOk = tursoReadyNow
+            ? await syncMoviesBatchToTurso(patchedBatch).catch(() => false)
+            : false;
+          if (batchTursoOk) tursoSavedAny = true;
+
+          if (!batchRtdbOk && !batchTursoOk) {
+            throw lastErr || new Error('Failed to save ratings to Firebase or Turso.');
+          }
+          if (!batchRtdbOk && batchTursoOk) {
+            upsertLocalMovies(patchedBatch);
+          }
+        }
+
         const done = Math.min(i + batch.length, targets.length);
         setStatusMsg(
-          `Fetching IMDb ratings: ${done} / ${targets.length} checked (${updatedCount} saved to Firebase)...`
+          `Fetching IMDb ratings: ${done} / ${targets.length} checked (${updatedCount} saved)...`
         );
       }
-      await logAdminAction('Enriched IMDb Ratings in Firebase', `${updatedCount} movies`);
+      await logAdminAction('Enriched IMDb Ratings', `${updatedCount} movies`);
       setStatusMsg(
-        `Saved ${updatedCount} real IMDb ratings directly into Firebase Realtime Database!`
+        rtdbFailedAny && tursoSavedAny
+          ? `Saved ${updatedCount} real IMDb ratings into Turso (Firebase failover)!`
+          : `Saved ${updatedCount} real IMDb ratings into Firebase${tursoSavedAny ? ' + Turso' : ''}!`
       );
     } catch (err) {
       setErrorMsg(err.message || 'Failed to enrich Firebase ratings.');
@@ -1450,14 +1691,23 @@ export default function AdminPage() {
           ? `Synced ${movieCategoryFilter} to Firebase + Turso`
           : 'Synced Full Catalog to Firebase + Turso'
       );
-      if (isTursoConfigured()) {
-        await syncMoviesBatchToTurso(targetMovies, (done, total) => {
-          setStatusMsg(`Firebase done! Syncing ${done} / ${total} movies to Turso...`);
-        });
+      const tursoAvailable = await probeTursoAvailability().catch(() => false);
+      setTursoReady(Boolean(tursoAvailable));
+
+      let fullTursoSynced = summary.tursoSynced && summary.skippedCount === 0;
+      if (tursoAvailable && !fullTursoSynced) {
+        fullTursoSynced = await syncMoviesBatchToTurso(targetMovies, (done, total) => {
+          setStatusMsg(`Syncing ${done} / ${total} movies to Turso...`);
+        }).catch(() => false);
+      }
+
+      if (tursoAvailable && fullTursoSynced) {
         setStatusMsg(
-          `Synced Firebase (+${summary.addedCount} new, ${summary.updatedCount} updated, ${summary.skippedCount} skipped${
-            summary.autoRatedCount > 0 ? `, ${summary.autoRatedCount} auto-rated` : ''
-          }${summary.cleanedCount > 0 ? `, ${summary.cleanedCount} duplicates replaced` : ''}) & Turso (${targetMovies.length} movies)!`
+          summary.rtdbFailed
+            ? `Synced ${targetMovies.length} movies to Turso (Firebase unavailable/limit failover)!`
+            : `Synced Firebase (+${summary.addedCount} new, ${summary.updatedCount} updated, ${summary.skippedCount} skipped${
+                summary.autoRatedCount > 0 ? `, ${summary.autoRatedCount} auto-rated` : ''
+              }${summary.cleanedCount > 0 ? `, ${summary.cleanedCount} duplicates replaced` : ''}) & Turso (${targetMovies.length} movies)!`
         );
       } else {
         setStatusMsg(
@@ -1474,9 +1724,11 @@ export default function AdminPage() {
   };
 
   const handleSyncAllToTurso = async () => {
-    if (!isTursoConfigured()) {
+    const tursoAvailable = await probeTursoAvailability().catch(() => false);
+    setTursoReady(Boolean(tursoAvailable));
+    if (!tursoAvailable) {
       setErrorMsg(
-        'Browser Turso proxy is disabled for security. Run "npm run sync-turso" in terminal or configure VITE_TURSO_PROXY_URL.'
+        'Turso proxy (/api/turso) is not configured yet. Add TURSO_DATABASE_URL and TURSO_AUTH_TOKEN on Netlify, or run "npm run sync-turso" locally.'
       );
       return;
     }
@@ -1491,10 +1743,13 @@ export default function AdminPage() {
     setErrorMsg('');
     setStatusMsg('');
     try {
-      await syncMoviesBatchToTurso(allToSync, (done, total) => {
+      const ok = await syncMoviesBatchToTurso(allToSync, (done, total) => {
         setStatusMsg(`Syncing ${done} / ${total} movies to Turso...`);
       });
-      setStatusMsg(`Synced ${allToSync.length} movies to Turso backup database!`);
+      if (!ok) {
+        throw new Error('Turso sync returned an incomplete response.');
+      }
+      setStatusMsg(`Synced ${allToSync.length} movies to Turso edge database!`);
     } catch (err) {
       setErrorMsg(err.message || 'Turso sync failed.');
     } finally {
@@ -1660,10 +1915,15 @@ export default function AdminPage() {
           </div>
           <p className="text-xs text-slate-400">
             Signed in as {user.email} •{' '}
-            <span className={isTursoConfigured() ? 'text-emerald-400' : 'text-cyan-400'}>
-              {isTursoConfigured()
-                ? 'Turso Backup: Proxy Connected'
-                : 'Turso Backup: Server CLI Mode (npm run sync-turso)'}
+            <span className={tursoReady ? 'text-emerald-400' : 'text-cyan-400'}>
+              {tursoReady === null
+                ? 'Turso Edge: Checking...'
+                : tursoReady
+                ? 'Turso Edge: Connected'
+                : 'Turso Edge: CLI Mode (npm run sync-turso)'}
+              {activeMoviesSource
+                ? ` • Active Feed: ${activeMoviesSource === 'turso' ? 'Turso (Fastest)' : 'Firebase RTDB'}`
+                : ''}
             </span>
           </p>
           <div className="flex flex-wrap gap-1.5 pt-1">

@@ -1,0 +1,226 @@
+import {
+  buildMovieUpsertStmt,
+  ensureTursoServerSchema,
+  getTursoServerConfig,
+  parseTursoMovieRow,
+  tursoExecuteServer,
+} from './tursoClient.js';
+
+const ANALYTICS_COLS = {
+  pageViews: 'page_views',
+  movieViews: 'movie_views',
+  downloads: 'downloads',
+};
+
+const OWNER_EMAIL = 'myvideo9939@gmail.com';
+
+async function verifyFirebaseAdmin(authHeader, env = process.env) {
+  const token = String(authHeader || '').replace(/^Bearer\s+/i, '').trim();
+  const apiKey = env.VITE_FIREBASE_API_KEY || '';
+  const dbUrl = String(env.VITE_FIREBASE_DATABASE_URL || '').replace(/\/$/, '');
+  if (!token || !apiKey) return null;
+
+  const lookupRes = await fetch(
+    `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken: token }),
+    }
+  ).catch(() => null);
+  if (!lookupRes || !lookupRes.ok) return null;
+
+  const lookupData = await lookupRes.json().catch(() => null);
+  const authUser = lookupData?.users?.[0];
+  const uid = authUser?.localId;
+  if (!uid) return null;
+
+  if (dbUrl) {
+    const adminRes = await fetch(
+      `${dbUrl}/admins/${encodeURIComponent(uid)}.json?auth=${encodeURIComponent(token)}`
+    ).catch(() => null);
+    if (adminRes && adminRes.ok) {
+      const adminProfile = await adminRes.json().catch(() => null);
+      if (adminProfile?.active) return { uid, adminProfile };
+      return null;
+    }
+  }
+
+  // Emergency failover: if Firebase RTDB itself is unreachable/quota-capped,
+  // still allow verified owner account authenticated via Firebase Auth ID token
+  if (
+    authUser?.email?.toLowerCase() === OWNER_EMAIL &&
+    authUser?.emailVerified === true
+  ) {
+    return {
+      uid,
+      adminProfile: { role: 'super_admin', active: true, categoryAccess: 'all' },
+    };
+  }
+  return null;
+}
+
+function canAdminAccessCategory(adminProfile, category) {
+  if (adminProfile.role === 'super_admin') return true;
+  if (adminProfile.categoryAccess !== 'specific') return true;
+  return Boolean(category && adminProfile.allowedCategories?.[category] === true);
+}
+
+/**
+ * Unified serverless request handler for Turso reads, failover writes, and analytics.
+ * Used by both Netlify Functions (`netlify/functions/turso.js`) and Vercel (`api/turso.js`).
+ */
+export async function handleTursoRequest({
+  method = 'GET',
+  query = {},
+  body = {},
+  authHeader = '',
+  env = process.env,
+}) {
+  const { isConfigured } = getTursoServerConfig(env);
+  const action = method === 'GET' ? String(query.action || 'health') : String(body?.action || '');
+  const payload = method === 'GET' ? query : body?.payload || {};
+
+  if (action === 'health') {
+    return {
+      status: 200,
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=60' },
+      data: { ok: true, configured: isConfigured },
+    };
+  }
+
+  if (!isConfigured) {
+    return {
+      status: 503,
+      headers: { 'Content-Type': 'application/json' },
+      data: { error: 'Turso backup is not configured on server' },
+    };
+  }
+
+  try {
+    await ensureTursoServerSchema(env);
+
+    if (action === 'fetchMovies') {
+      const includeDrafts = payload.includeDrafts === '1' || payload.includeDrafts === true;
+      let allowDrafts = false;
+      if (includeDrafts && authHeader) {
+        const adminCtx = await verifyFirebaseAdmin(authHeader, env);
+        allowDrafts = Boolean(adminCtx);
+      }
+
+      const sql = allowDrafts
+        ? 'SELECT * FROM custom_movies ORDER BY created_at DESC LIMIT 5000'
+        : "SELECT * FROM custom_movies WHERE status IS NULL OR status != 'draft' ORDER BY created_at DESC LIMIT 5000";
+
+      const data = await tursoExecuteServer([{ sql }], env);
+      const result = data?.results?.[0]?.response?.result;
+      const movies = result ? (result.rows || []).map((r) => parseTursoMovieRow(result.cols, r)) : [];
+      return {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': allowDrafts ? 'no-store' : 'public, max-age=30, s-maxage=120',
+        },
+        data: { movies },
+      };
+    }
+
+    if (action === 'fetchMovieById') {
+      const movieId = String(payload.movieId || '').slice(0, 128);
+      if (!movieId) {
+        return { status: 400, headers: { 'Content-Type': 'application/json' }, data: { error: 'Missing movieId' } };
+      }
+      const data = await tursoExecuteServer(
+        [{ sql: 'SELECT * FROM custom_movies WHERE id = ? LIMIT 1', args: [movieId] }],
+        env
+      );
+      const result = data?.results?.[0]?.response?.result;
+      const movie =
+        result && result.rows?.length ? parseTursoMovieRow(result.cols, result.rows[0]) : null;
+      return {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=30, s-maxage=120' },
+        data: { movie },
+      };
+    }
+
+    if (method !== 'POST') {
+      return { status: 405, headers: { 'Content-Type': 'application/json' }, data: { error: 'POST required for mutations' } };
+    }
+
+    if (action === 'trackAnalytics') {
+      const dateKey = String(payload.dateKey || '');
+      const col = ANALYTICS_COLS[payload.field];
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey) || !col) {
+        return { status: 400, headers: { 'Content-Type': 'application/json' }, data: { error: 'Invalid analytics parameters' } };
+      }
+      await tursoExecuteServer(
+        [
+          {
+            sql: `INSERT INTO analytics_daily (date, ${col}, updated_at)
+                  VALUES (?, 1, ?)
+                  ON CONFLICT(date) DO UPDATE SET
+                    ${col} = ${col} + 1,
+                    updated_at = excluded.updated_at`,
+            args: [dateKey, Date.now()],
+          },
+        ],
+        env
+      );
+      return { status: 200, headers: { 'Content-Type': 'application/json' }, data: { ok: true } };
+    }
+
+    // Mutations require active Firebase Admin verification
+    const adminCtx = await verifyFirebaseAdmin(authHeader, env);
+    if (!adminCtx) {
+      return { status: 403, headers: { 'Content-Type': 'application/json' }, data: { error: 'Active Admin authentication required' } };
+    }
+    const { adminProfile } = adminCtx;
+    const isSuper = adminProfile.role === 'super_admin';
+
+    if (action === 'syncMovie') {
+      const movie = payload.movie;
+      if (!movie?.id || !movie?.title) {
+        return { status: 400, headers: { 'Content-Type': 'application/json' }, data: { error: 'Invalid movie payload' } };
+      }
+      if (!isSuper && adminProfile.permissions?.canAddMovies === false) {
+        return { status: 403, headers: { 'Content-Type': 'application/json' }, data: { error: 'Missing add/edit permission' } };
+      }
+      if (!canAdminAccessCategory(adminProfile, movie.category)) {
+        return { status: 403, headers: { 'Content-Type': 'application/json' }, data: { error: 'Forbidden category' } };
+      }
+      await tursoExecuteServer([buildMovieUpsertStmt(movie)], env);
+      return { status: 200, headers: { 'Content-Type': 'application/json' }, data: { ok: true } };
+    }
+
+    if (action === 'syncBatch') {
+      const movies = Array.isArray(payload.movies) ? payload.movies.slice(0, 100) : [];
+      if (!isSuper && adminProfile.permissions?.canAddMovies === false) {
+        return { status: 403, headers: { 'Content-Type': 'application/json' }, data: { error: 'Missing add permission' } };
+      }
+      const allowed = movies.filter(
+        (m) => m?.id && m?.title && canAdminAccessCategory(adminProfile, m.category)
+      );
+      if (allowed.length > 0) {
+        await tursoExecuteServer(allowed.map(buildMovieUpsertStmt), env);
+      }
+      return { status: 200, headers: { 'Content-Type': 'application/json' }, data: { ok: true, count: allowed.length } };
+    }
+
+    if (action === 'deleteMovie') {
+      const movieId = String(payload.movieId || '').slice(0, 128);
+      if (!movieId) {
+        return { status: 400, headers: { 'Content-Type': 'application/json' }, data: { error: 'Missing movieId' } };
+      }
+      if (!isSuper && adminProfile.permissions?.canDeleteMovies !== true) {
+        return { status: 403, headers: { 'Content-Type': 'application/json' }, data: { error: 'Missing delete permission' } };
+      }
+      await tursoExecuteServer([{ sql: 'DELETE FROM custom_movies WHERE id = ?', args: [movieId] }], env);
+      return { status: 200, headers: { 'Content-Type': 'application/json' }, data: { ok: true } };
+    }
+
+    return { status: 400, headers: { 'Content-Type': 'application/json' }, data: { error: 'Unsupported action' } };
+  } catch (err) {
+    return { status: 500, headers: { 'Content-Type': 'application/json' }, data: { error: err?.message || 'Server error' } };
+  }
+}
