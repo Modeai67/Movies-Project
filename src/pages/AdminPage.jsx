@@ -1,0 +1,3126 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link, Navigate, useLocation } from 'react-router-dom';
+import {
+  onValue,
+  push,
+  ref,
+  remove,
+  set,
+  update,
+} from 'firebase/database';
+import {
+  Activity,
+  BarChart3,
+  Check,
+  Copy,
+  Download,
+  Edit3,
+  ExternalLink,
+  Eye,
+  Film,
+  FolderPlus,
+  Layers,
+  Lock,
+  LogOut,
+  Plus,
+  Search,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+  Star,
+  Trash2,
+  Upload,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
+import { mergeWithCatalog, useCatalogMovies } from '../data/catalogMovies';
+import { DEFAULT_CATEGORIES, mergeCategories } from '../data/categories';
+import { rtdb } from '../firebase';
+import { getTodayKey } from '../services/analyticsTracker';
+import {
+  enrichMoviesWithRatings,
+  resolveOnlineMovieMeta,
+} from '../services/ratingEnricher';
+import {
+  deleteMovieFromTurso,
+  fetchMoviesFromTurso,
+  isTursoConfigured,
+  syncMovieToTurso,
+  syncMoviesBatchToTurso,
+} from '../services/tursoBackup';
+import {
+  convertUploadedJsonToMovies,
+  deduplicateMovies,
+  movieIdentityKey,
+} from '../utils/catalogConverter';
+import {
+  getMovieLinkStats,
+  probeMovieDirectLinks,
+  sanitizeDownloads,
+  scoreMovieForKeep,
+} from '../utils/linkHealth';
+import {
+  extractSafeYoutubeId,
+  isValidEmail,
+  isValidFirebaseUid,
+  safeJsonParse,
+  sanitizeHttpUrl,
+  sanitizePosterOrImageRef,
+  sanitizeText,
+} from '../utils/security';
+
+const hasDownloadDiff = (listA = [], listB = []) =>
+  listA.length !== listB.length ||
+  listA.some((q, idx) => (q.mirrors?.length || 0) !== (listB[idx]?.mirrors?.length || 0));
+
+const deleteMovieIdsInBatches = async (ids, onProgress) => {
+  const batchSize = 25;
+  for (let i = 0; i < ids.length; i += batchSize) {
+    const batch = ids.slice(i, i + batchSize);
+    await Promise.all(
+      batch.map(async (id) => {
+        await remove(ref(rtdb, `custom_movies/${id}`));
+        await deleteMovieFromTurso(id).catch(() => {});
+      })
+    );
+    if (onProgress) onProgress(Math.min(i + batch.length, ids.length), ids.length);
+  }
+};
+
+const createEmptyQuality = (quality = '720p', size = '1.1 GB') => ({
+  quality,
+  size,
+  codec: 'x264 • Dual Audio',
+  mirrors: [
+    { label: 'Server 1 (Fast)', url: '' },
+    { label: 'Mirror 2 (Backup)', url: '' },
+  ],
+});
+
+const INITIAL_MOVIE_FORM = {
+  title: '',
+  year: '2026',
+  category: 'Bollywood',
+  genresText: 'Action, Thriller',
+  runtime: '2h 15m',
+  rating: '',
+  audio: 'Dual Audio [Hindi + English]',
+  director: '',
+  castText: '',
+  posterUrl: '',
+  backdropUrl: '',
+  screenshotsText: '',
+  trailerUrl: '',
+  overview: '',
+  featured: false,
+  status: 'published',
+  downloads: [
+    createEmptyQuality('480p', '450 MB'),
+    createEmptyQuality('720p', '1.1 GB'),
+    createEmptyQuality('1080p', '2.4 GB'),
+  ],
+};
+
+export default function AdminPage() {
+  const {
+    user,
+    loading,
+    adminProfile,
+    adminLoading,
+    isActiveAdmin,
+    isSuperAdmin,
+    adminPermissions,
+    logout,
+  } = useAuth();
+  const location = useLocation();
+
+  const [tab, setTab] = useState('movies');
+  const [adminsList, setAdminsList] = useState([]);
+  const [usersList, setUsersList] = useState([]);
+  const [moviesList, setMoviesList] = useState([]);
+  const [dailyStats, setDailyStats] = useState({});
+  const [visitorsByDay, setVisitorsByDay] = useState({});
+  const [movieStats, setMovieStats] = useState({});
+
+  const [movieForm, setMovieForm] = useState(INITIAL_MOVIE_FORM);
+  const [editingMovieId, setEditingMovieId] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [statusMsg, setStatusMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+  const [copiedUid, setCopiedUid] = useState(false);
+
+  // Sub-admin grant form
+  const [newAdminUid, setNewAdminUid] = useState('');
+  const [newAdminEmail, setNewAdminEmail] = useState('');
+  const [newAdminName, setNewAdminName] = useState('');
+  const [newAdminPhone, setNewAdminPhone] = useState('');
+  const [newAdminNotes, setNewAdminNotes] = useState('');
+  const [newAdminRole, setNewAdminRole] = useState('sub_admin');
+  const [newAdminPerms, setNewAdminPerms] = useState({
+    canAddMovies: true,
+    canEditMovies: true,
+    canDeleteMovies: false,
+    canViewAnalytics: true,
+  });
+  const [newAdminCategoryAccess, setNewAdminCategoryAccess] = useState('all');
+  const [newAdminAllowedCategories, setNewAdminAllowedCategories] = useState({});
+  const [adminLogs, setAdminLogs] = useState([]);
+  const catalogMovies = useCatalogMovies();
+  const [adminVisibleCount, setAdminVisibleCount] = useState(50);
+
+  // Categories, search, filter, bulk & import tools
+  const [customCategories, setCustomCategories] = useState([]);
+  const [newCategoryName, setNewCategoryName] = useState('');
+  const [movieSearch, setMovieSearch] = useState('');
+  const [movieCategoryFilter, setMovieCategoryFilter] = useState('All');
+  const [movieSort, setMovieSort] = useState('latest');
+  const [selectedMovieIds, setSelectedMovieIds] = useState([]);
+  const [bulkMoveCategory, setBulkMoveCategory] = useState('');
+  const [importCategory, setImportCategory] = useState('');
+  const [adminSearch, setAdminSearch] = useState('');
+  const [logSearch, setLogSearch] = useState('');
+  const fileInputRef = useRef(null);
+
+  useEffect(() => {
+    const unsubCategories = onValue(
+      ref(rtdb, 'settings/categories'),
+      (snap) => {
+        const val = snap.val();
+        if (!val) {
+          setCustomCategories([]);
+        } else if (Array.isArray(val)) {
+          setCustomCategories(val.filter(Boolean));
+        } else {
+          setCustomCategories(Object.values(val).filter(Boolean));
+        }
+      },
+      () => {}
+    );
+    return () => unsubCategories();
+  }, []);
+
+  useEffect(() => {
+    if (!user || !isActiveAdmin) return undefined;
+
+    const unsubMovies = onValue(
+      ref(rtdb, 'custom_movies'),
+      async (snap) => {
+        const data = snap.val() || {};
+        const list = Object.entries(data)
+          .map(([id, val]) => ({ id, ...val }))
+          .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        if (list.length > 0) {
+          setMoviesList(list);
+        } else {
+          const backup = await fetchMoviesFromTurso().catch(() => []);
+          setMoviesList(backup);
+        }
+      },
+      async () => {
+        const backup = await fetchMoviesFromTurso().catch(() => []);
+        if (backup.length > 0) setMoviesList(backup);
+      }
+    );
+
+    return () => {
+      unsubMovies();
+    };
+  }, [user, isActiveAdmin]);
+
+  useEffect(() => {
+    if (!isSuperAdmin) return undefined;
+    const unsubAdmins = onValue(
+      ref(rtdb, 'admins'),
+      (snap) => {
+        const data = snap.val() || {};
+        setAdminsList(Object.values(data));
+      },
+      () => {}
+    );
+    const unsubUsers = onValue(
+      ref(rtdb, 'users'),
+      (snap) => {
+        const data = snap.val() || {};
+        setUsersList(Object.values(data));
+      },
+      () => {}
+    );
+    const unsubLogs = onValue(
+      ref(rtdb, 'admin_logs'),
+      (snap) => {
+        const data = snap.val() || {};
+        const list = Object.entries(data)
+          .map(([id, val]) => ({ id, ...val }))
+          .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
+          .slice(0, 100);
+        setAdminLogs(list);
+      },
+      () => {}
+    );
+    return () => {
+      unsubAdmins();
+      unsubUsers();
+      unsubLogs();
+    };
+  }, [isSuperAdmin]);
+
+  useEffect(() => {
+    if (!isActiveAdmin || !adminPermissions.canViewAnalytics) return undefined;
+    const unsubDaily = onValue(ref(rtdb, 'analytics/daily'), (snap) => {
+      setDailyStats(snap.val() || {});
+    });
+    const unsubVisitors = onValue(ref(rtdb, 'analytics/visitors'), (snap) => {
+      setVisitorsByDay(snap.val() || {});
+    });
+    const unsubMovieStats = onValue(ref(rtdb, 'analytics/movies'), (snap) => {
+      setMovieStats(snap.val() || {});
+    });
+    return () => {
+      unsubDaily();
+      unsubVisitors();
+      unsubMovieStats();
+    };
+  }, [isActiveAdmin, adminPermissions.canViewAnalytics]);
+
+  const categories = useMemo(
+    () => mergeCategories(customCategories),
+    [customCategories]
+  );
+
+  const accessibleCategories = useMemo(() => {
+    if (isSuperAdmin || adminPermissions.categoryAccess === 'all') {
+      return categories;
+    }
+    const allowedSet = new Set(
+      Array.isArray(adminPermissions.allowedCategories)
+        ? adminPermissions.allowedCategories
+        : []
+    );
+    return categories.filter((c) => allowedSet.has(c));
+  }, [categories, isSuperAdmin, adminPermissions.categoryAccess, adminPermissions.allowedCategories]);
+
+  const effectiveFormCategory = accessibleCategories.includes(movieForm.category)
+    ? movieForm.category
+    : accessibleCategories[0] || '';
+
+  const categoryCounts = useMemo(() => {
+    const counts = {};
+    for (const c of categories) counts[c] = 0;
+    for (const m of moviesList) {
+      const cat = m.category || 'Uncategorized';
+      counts[cat] = (counts[cat] || 0) + 1;
+    }
+    return counts;
+  }, [categories, moviesList]);
+
+  const movieStatsSummary = useMemo(() => {
+    let featuredCount = 0;
+    let draftCount = 0;
+    let missingLinksCount = 0;
+    for (const m of moviesList) {
+      if (m.featured) featuredCount++;
+      if (m.status === 'draft') draftCount++;
+      if (!getMovieLinkStats(m).hasWorkingLinks) missingLinksCount++;
+    }
+    return {
+      total: moviesList.length,
+      featuredCount,
+      draftCount,
+      missingLinksCount,
+    };
+  }, [moviesList]);
+
+  const duplicateRemoteMovies = useMemo(() => {
+    const bestByKey = new Map();
+    const extras = [];
+    for (const m of moviesList) {
+      const key = movieIdentityKey(m);
+      const prev = bestByKey.get(key);
+      if (!prev) {
+        bestByKey.set(key, m);
+        continue;
+      }
+      if (scoreMovieForKeep(m) > scoreMovieForKeep(prev)) {
+        extras.push(prev);
+        bestByKey.set(key, m);
+      } else {
+        extras.push(m);
+      }
+    }
+    return extras;
+  }, [moviesList]);
+
+  const filteredMovies = useMemo(() => {
+    const q = movieSearch.trim().toLowerCase();
+    let list = moviesList.filter((m) => {
+      if (movieCategoryFilter !== 'All' && (m.category || '') !== movieCategoryFilter) {
+        return false;
+      }
+      if (movieSort === 'missing_links' && getMovieLinkStats(m).hasWorkingLinks) {
+        return false;
+      }
+      if (movieSort === 'drafts' && m.status !== 'draft') return false;
+      if (movieSort === 'featured' && !m.featured) return false;
+      if (!q) return true;
+      return (
+        m.title?.toLowerCase().includes(q) ||
+        m.fullTitle?.toLowerCase().includes(q) ||
+        m.category?.toLowerCase().includes(q) ||
+        m.audio?.toLowerCase().includes(q) ||
+        String(m.year || '').includes(q) ||
+        String(m.id || '').toLowerCase().includes(q)
+      );
+    });
+
+    list = [...list].sort((a, b) => {
+      if (movieSort === 'title') return (a.title || '').localeCompare(b.title || '');
+      if (movieSort === 'year') return Number(b.year || 0) - Number(a.year || 0);
+      if (movieSort === 'rating') return Number(b.vote_average || 0) - Number(a.vote_average || 0);
+      return Number(b.createdAt || 0) - Number(a.createdAt || 0);
+    });
+    return list;
+  }, [moviesList, movieCategoryFilter, movieSearch, movieSort]);
+
+  const filteredAdmins = useMemo(() => {
+    const q = adminSearch.trim().toLowerCase();
+    if (!q) return adminsList;
+    return adminsList.filter(
+      (a) =>
+        a.displayName?.toLowerCase().includes(q) ||
+        a.email?.toLowerCase().includes(q) ||
+        a.uid?.toLowerCase().includes(q) ||
+        a.notes?.toLowerCase().includes(q)
+    );
+  }, [adminsList, adminSearch]);
+
+  const filteredLogs = useMemo(() => {
+    const q = logSearch.trim().toLowerCase();
+    if (!q) return adminLogs;
+    return adminLogs.filter(
+      (l) =>
+        l.action?.toLowerCase().includes(q) ||
+        l.target?.toLowerCase().includes(q) ||
+        l.actorEmail?.toLowerCase().includes(q)
+    );
+  }, [adminLogs, logSearch]);
+
+  if (loading || adminLoading) {
+    return (
+      <div className="min-h-[60vh] flex items-center justify-center">
+        <div className="h-10 w-10 rounded-full border-4 border-red-600 border-t-transparent animate-spin" />
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <Navigate to="/login" replace state={{ from: location }} />;
+  }
+
+  const handleClaimSuperAdmin = async () => {
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await set(ref(rtdb, `admins/${user.uid}`), {
+        uid: user.uid,
+        email: user.email || '',
+        displayName: user.displayName || user.email?.split('@')[0] || 'Super Admin',
+        role: 'super_admin',
+        active: true,
+        addedBy: user.uid,
+        createdAt: Date.now(),
+      });
+      setStatusMsg('Super Admin access activated!');
+    } catch (err) {
+      setErrorMsg(err.message || 'Could not claim Super Admin.');
+    }
+  };
+
+  const handleCopyUid = () => {
+    navigator.clipboard?.writeText(user.uid);
+    setCopiedUid(true);
+    setTimeout(() => setCopiedUid(false), 2000);
+  };
+
+  if (!isActiveAdmin) {
+    const canBootstrapOwner = user.email?.toLowerCase() === 'myvideo9939@gmail.com';
+    return (
+      <div className="max-w-lg mx-auto px-4 py-16">
+        <div className="rounded-2xl bg-[#131722] border border-white/10 p-6 sm:p-8 space-y-5 text-center">
+          <div className="w-12 h-12 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-400 grid place-items-center mx-auto">
+            <ShieldAlert size={24} />
+          </div>
+
+          {canBootstrapOwner ? (
+            <>
+              <h1 className="font-['Outfit',sans-serif] text-2xl font-bold text-white">
+                Activate Super Admin
+              </h1>
+              <p className="text-sm text-slate-300">
+                Activate Super Admin access for <strong>{user.email}</strong> to manage movies and Sub-Admins.
+              </p>
+              {errorMsg && (
+                <div className="text-xs text-red-300 bg-red-500/10 border border-red-500/30 rounded-lg p-3">
+                  {errorMsg}
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={handleClaimSuperAdmin}
+                className="w-full py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-semibold text-sm cursor-pointer"
+              >
+                Claim Super Admin Access
+              </button>
+            </>
+          ) : (
+            <>
+              <h1 className="font-['Outfit',sans-serif] text-2xl font-bold text-white">
+                Admin Access Required
+              </h1>
+              <p className="text-sm text-slate-400">
+                {adminProfile && !adminProfile.active
+                  ? 'Your admin account is currently paused by the Super Admin.'
+                  : 'Ask your Super Admin to grant you Sub-Admin access using your UID below:'}
+              </p>
+              <div className="flex items-center justify-between gap-2 bg-[#0b0d13] border border-white/10 rounded-xl px-3 py-2 text-xs text-slate-200">
+                <span className="truncate">{user.uid}</span>
+                <button
+                  type="button"
+                  onClick={handleCopyUid}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/10 hover:bg-white/20 cursor-pointer shrink-0"
+                >
+                  {copiedUid ? <Check size={13} /> : <Copy size={13} />}
+                  {copiedUid ? 'Copied' : 'Copy UID'}
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={logout}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-sm text-white cursor-pointer"
+              >
+                <LogOut size={15} /> Sign Out
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // Quality & Mirror handlers
+  const addQualityBlock = () => {
+    setMovieForm((prev) => ({
+      ...prev,
+      downloads: [...prev.downloads, createEmptyQuality('4K UHD', '5.5 GB')],
+    }));
+  };
+
+  const removeQualityBlock = (qIndex) => {
+    setMovieForm((prev) => ({
+      ...prev,
+      downloads: prev.downloads.filter((_, idx) => idx !== qIndex),
+    }));
+  };
+
+  const updateQualityField = (qIndex, field, value) => {
+    setMovieForm((prev) => ({
+      ...prev,
+      downloads: prev.downloads.map((q, idx) =>
+        idx === qIndex ? { ...q, [field]: value } : q
+      ),
+    }));
+  };
+
+  const addMirrorToQuality = (qIndex) => {
+    setMovieForm((prev) => ({
+      ...prev,
+      downloads: prev.downloads.map((q, idx) =>
+        idx === qIndex
+          ? {
+              ...q,
+              mirrors: [
+                ...(q.mirrors || []),
+                { label: `Mirror ${(q.mirrors?.length || 0) + 1}`, url: '' },
+              ],
+            }
+          : q
+      ),
+    }));
+  };
+
+  const removeMirrorFromQuality = (qIndex, mIndex) => {
+    setMovieForm((prev) => ({
+      ...prev,
+      downloads: prev.downloads.map((q, idx) =>
+        idx === qIndex
+          ? { ...q, mirrors: q.mirrors.filter((_, j) => j !== mIndex) }
+          : q
+      ),
+    }));
+  };
+
+  const updateMirrorField = (qIndex, mIndex, field, value) => {
+    setMovieForm((prev) => ({
+      ...prev,
+      downloads: prev.downloads.map((q, idx) =>
+        idx === qIndex
+          ? {
+              ...q,
+              mirrors: q.mirrors.map((m, j) =>
+                j === mIndex ? { ...m, [field]: value } : m
+              ),
+            }
+          : q
+      ),
+    }));
+  };
+
+  const logAdminAction = async (action, target) => {
+    if (!user) return;
+    try {
+      await push(ref(rtdb, 'admin_logs'), {
+        actorUid: user.uid,
+        actorEmail: user.email || '',
+        actorRole: isSuperAdmin ? 'super_admin' : 'sub_admin',
+        action,
+        target,
+        timestamp: Date.now(),
+      });
+      await update(ref(rtdb, `admins/${user.uid}`), {
+        lastActionAt: Date.now(),
+      });
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  const buildFormFromMovie = (m, asCopy = false) => ({
+    title: asCopy ? `${m.title || ''} (Copy)` : m.title || '',
+    year: String(m.year || m.release_date?.slice(0, 4) || '2026'),
+    category: m.category || accessibleCategories[0] || 'Bollywood',
+    genresText: (m.genres || []).map((g) => g.name || g).join(', '),
+    runtime: String(m.runtime || '2h 15m'),
+    rating: String(m.vote_average || ''),
+    imdbId: m.imdb_id || '',
+    ratingSource: m.ratingSource || '',
+    audio: m.audio || 'Dual Audio [Hindi + English]',
+    director: m.director || '',
+    castText: (m.castNames || []).join(', '),
+    posterUrl: m.poster_path || '',
+    backdropUrl: m.backdrop_path || '',
+    screenshotsText: Array.isArray(m.screenshots) ? m.screenshots.join('\n') : '',
+    trailerUrl: m.trailerUrl || '',
+    overview: m.overview || '',
+    featured: Boolean(m.featured),
+    status: m.status || 'published',
+    downloads:
+      Array.isArray(m.downloads) && m.downloads.length > 0
+        ? m.downloads
+        : [createEmptyQuality('720p', '1.1 GB')],
+  });
+
+  const handleSaveMovie = async (e) => {
+    e.preventDefault();
+    const cleanTitle = sanitizeText(movieForm.title, 250);
+    if (!cleanTitle) return;
+    if (!adminPermissions.canAccessCategory(effectiveFormCategory)) {
+      setErrorMsg(`You do not have category access for "${effectiveFormCategory}".`);
+      return;
+    }
+    setSaving(true);
+    setErrorMsg('');
+    setStatusMsg('');
+
+    const cleanDownloads = sanitizeDownloads(
+      movieForm.downloads.map((q) => ({
+        quality: sanitizeText(q.quality, 40) || '720p',
+        size: sanitizeText(q.size, 40) || '1.0 GB',
+        codec: sanitizeText(q.codec, 60) || 'x264',
+        mirrors: (q.mirrors || [])
+          .map((m, idx) => ({
+            label: sanitizeText(m.label, 80) || `Mirror ${idx + 1}`,
+            url: sanitizeHttpUrl(m.url),
+          }))
+          .filter((m) => Boolean(m.url)),
+      }))
+    );
+
+    const parsedYear = Math.min(2100, Math.max(1900, Number(movieForm.year) || 2026));
+    const enteredRating = Number(movieForm.rating);
+    let finalRating = enteredRating > 0 && enteredRating <= 10 ? Number(enteredRating.toFixed(1)) : 0;
+    let finalRatingSource = movieForm.ratingSource || (finalRating > 0 ? 'Manual' : '');
+    let finalImdbId = movieForm.imdbId || '';
+    let finalTrailer =
+      extractSafeYoutubeId(movieForm.trailerUrl) || sanitizeHttpUrl(movieForm.trailerUrl) || '';
+
+    // Automatically fetch real online rating & trailer if rating was left blank or 0
+    if (!(finalRating > 0)) {
+      setStatusMsg(`Auto-fetching online IMDb rating for "${cleanTitle}"...`);
+      const autoMeta = await resolveOnlineMovieMeta({
+        title: cleanTitle,
+        year: String(parsedYear),
+        imdbId: finalImdbId,
+      }).catch(() => null);
+
+      if (autoMeta) {
+        if (autoMeta.vote_average > 0) {
+          finalRating = autoMeta.vote_average;
+          finalRatingSource = autoMeta.ratingSource || 'IMDb';
+        }
+        if (autoMeta.imdb_id && !finalImdbId) finalImdbId = autoMeta.imdb_id;
+        if (autoMeta.trailerKey && !finalTrailer) finalTrailer = autoMeta.trailerKey;
+      }
+    }
+
+    const cleanPoster = sanitizePosterOrImageRef(movieForm.posterUrl);
+    const cleanBackdrop = sanitizePosterOrImageRef(movieForm.backdropUrl) || cleanPoster;
+
+    const payload = {
+      ...(editingMovieId ? { id: editingMovieId } : {}),
+      title: cleanTitle,
+      release_date: `${parsedYear}-01-01`,
+      year: parsedYear,
+      category: sanitizeText(effectiveFormCategory, 80),
+      genres: movieForm.genresText
+        .split(',')
+        .map((g, i) => ({ id: i + 1, name: sanitizeText(g, 40) }))
+        .filter((g) => g.name),
+      runtime: sanitizeText(movieForm.runtime, 40),
+      vote_average: finalRating,
+      ...(finalImdbId ? { imdb_id: finalImdbId } : {}),
+      ...(finalRatingSource ? { ratingSource: finalRatingSource } : {}),
+      audio: sanitizeText(movieForm.audio, 120) || 'Hindi',
+      director: sanitizeText(movieForm.director, 120) || 'TBA',
+      castNames: movieForm.castText
+        .split(',')
+        .map((c) => sanitizeText(c, 80))
+        .filter(Boolean),
+      poster_path: cleanPoster,
+      backdrop_path: cleanBackdrop,
+      screenshots: String(movieForm.screenshotsText || '')
+        .split(/[\n,]+/)
+        .map((s) => sanitizeHttpUrl(s))
+        .filter(Boolean),
+      trailerUrl: finalTrailer,
+      overview: sanitizeText(movieForm.overview, 4000) || 'No overview added yet.',
+      featured: Boolean(movieForm.featured),
+      status: movieForm.status === 'draft' ? 'draft' : 'published',
+      downloads: cleanDownloads,
+      updatedBy: user.uid,
+      updatedAt: Date.now(),
+    };
+
+    try {
+      const ratingNote =
+        finalRating > 0 ? ` (${finalRatingSource || 'IMDb'} ★ ${finalRating}/10)` : '';
+      if (editingMovieId) {
+        if (!adminPermissions.canEditMovies) {
+          setErrorMsg('You do not have permission to edit movies.');
+          setSaving(false);
+          return;
+        }
+        await update(ref(rtdb, `custom_movies/${editingMovieId}`), payload);
+        await syncMovieToTurso({ id: editingMovieId, ...payload }).catch(() => {});
+        await logAdminAction('Edited Movie', payload.title);
+        setStatusMsg(`Updated "${payload.title}"${ratingNote} in Firebase!`);
+        setEditingMovieId(null);
+      } else {
+        if (!adminPermissions.canAddMovies) {
+          setErrorMsg('You do not have permission to add movies.');
+          setSaving(false);
+          return;
+        }
+        const existingByKey = !editingMovieId
+          ? moviesList.find((m) => movieIdentityKey(m) === movieIdentityKey(payload))
+          : null;
+
+        if (existingByKey) {
+          if (!adminPermissions.canEditMovies) {
+            setErrorMsg(`"${payload.title}" already exists and you lack edit permission.`);
+            setSaving(false);
+            return;
+          }
+          await update(ref(rtdb, `custom_movies/${existingByKey.id}`), {
+            ...payload,
+            id: existingByKey.id,
+          });
+          await syncMovieToTurso({ ...existingByKey, ...payload }).catch(() => {});
+          await logAdminAction('Updated Existing Movie (Deduplicated)', payload.title);
+          setStatusMsg(
+            `"${payload.title}" already existed — updated existing entry${ratingNote} instead of creating a duplicate!`
+          );
+        } else {
+          const newRef = push(ref(rtdb, 'custom_movies'));
+          const fullMovie = {
+            ...payload,
+            id: newRef.key,
+            createdBy: user.uid,
+            createdAt: Date.now(),
+          };
+          await set(newRef, fullMovie);
+          await syncMovieToTurso(fullMovie).catch(() => {});
+          await logAdminAction('Published Movie', payload.title);
+          setStatusMsg(`Published "${payload.title}"${ratingNote} live to Firebase!`);
+        }
+      }
+      setMovieForm({
+        ...INITIAL_MOVIE_FORM,
+        category: accessibleCategories[0] || 'Bollywood',
+      });
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to save movie.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleEditMovie = (m) => {
+    if (!adminPermissions.canAccessCategory(m.category)) {
+      setErrorMsg(`You do not have access to edit "${m.category}" movies.`);
+      return;
+    }
+    setEditingMovieId(m.id);
+    setMovieForm(buildFormFromMovie(m, false));
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleDuplicateMovie = (m) => {
+    const targetCategory = adminPermissions.canAccessCategory(m.category)
+      ? m.category
+      : accessibleCategories[0] || 'Bollywood';
+    setEditingMovieId(null);
+    setMovieForm({ ...buildFormFromMovie(m, true), category: targetCategory });
+    setStatusMsg(`Loaded copy of "${m.title}" into form — edit and publish.`);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleToggleFeatured = async (m) => {
+    if (!adminPermissions.canEditMovies || !adminPermissions.canAccessCategory(m.category)) {
+      setErrorMsg('You do not have permission to feature movies in this category.');
+      return;
+    }
+    try {
+      const nextVal = !m.featured;
+      await update(ref(rtdb, `custom_movies/${m.id}`), {
+        featured: nextVal,
+        updatedBy: user.uid,
+        updatedAt: Date.now(),
+      });
+      await logAdminAction(nextVal ? 'Featured Movie' : 'Unfeatured Movie', m.title);
+      setStatusMsg(
+        nextVal
+          ? `"${m.title}" pinned as Featured Hero!`
+          : `Removed Featured flag from "${m.title}".`
+      );
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to update featured flag.');
+    }
+  };
+
+  const handleDeleteMovie = async (movieId, title, category) => {
+    if (!adminPermissions.canDeleteMovies || !adminPermissions.canAccessCategory(category)) {
+      setErrorMsg('You do not have permission to delete this movie.');
+      return;
+    }
+    try {
+      await remove(ref(rtdb, `custom_movies/${movieId}`));
+      await deleteMovieFromTurso(movieId).catch(() => {});
+      await logAdminAction('Deleted Movie', title);
+      setSelectedMovieIds((prev) => prev.filter((id) => id !== movieId));
+      setStatusMsg(`Deleted "${title}" from Firebase${isTursoConfigured() ? ' + Turso' : ''}.`);
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to delete movie.');
+    }
+  };
+
+  const toggleSelectMovie = (movieId) => {
+    setSelectedMovieIds((prev) =>
+      prev.includes(movieId)
+        ? prev.filter((id) => id !== movieId)
+        : [...prev, movieId]
+    );
+  };
+
+  const handleSelectAllFiltered = () => {
+    const editableIds = filteredMovies
+      .filter((m) => adminPermissions.canAccessCategory(m.category))
+      .map((m) => m.id);
+    const allSelected =
+      editableIds.length > 0 && editableIds.every((id) => selectedMovieIds.includes(id));
+    setSelectedMovieIds(allSelected ? [] : editableIds);
+  };
+
+  const handleBulkMoveCategory = async () => {
+    const targetCat = bulkMoveCategory || accessibleCategories[0];
+    if (!targetCat || selectedMovieIds.length === 0) return;
+    if (!adminPermissions.canEditMovies || !adminPermissions.canAccessCategory(targetCat)) {
+      setErrorMsg(`You do not have permission to move movies to "${targetCat}".`);
+      return;
+    }
+    setSaving(true);
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const movable = moviesList.filter(
+        (m) =>
+          selectedMovieIds.includes(m.id) &&
+          adminPermissions.canAccessCategory(m.category)
+      );
+      await Promise.all(
+        movable.map((m) =>
+          update(ref(rtdb, `custom_movies/${m.id}`), {
+            category: targetCat,
+            updatedBy: user.uid,
+            updatedAt: Date.now(),
+          })
+        )
+      );
+      await logAdminAction(`Bulk Moved to ${targetCat}`, `${movable.length} movies`);
+      setStatusMsg(`Moved ${movable.length} movies to "${targetCat}".`);
+      setSelectedMovieIds([]);
+    } catch (err) {
+      setErrorMsg(err.message || 'Bulk category move failed.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleBulkDeleteMovies = async () => {
+    if (!adminPermissions.canDeleteMovies || selectedMovieIds.length === 0) {
+      setErrorMsg('You do not have permission to delete selected movies.');
+      return;
+    }
+    const deletable = moviesList.filter(
+      (m) =>
+        selectedMovieIds.includes(m.id) &&
+        adminPermissions.canAccessCategory(m.category)
+    );
+    if (deletable.length === 0) return;
+    if (!window.confirm(`Delete ${deletable.length} selected movies permanently?`)) {
+      return;
+    }
+    setSaving(true);
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      for (let i = 0; i < deletable.length; i += 10) {
+        const batch = deletable.slice(i, i + 10);
+        await Promise.all(
+          batch.map((m) => remove(ref(rtdb, `custom_movies/${m.id}`)))
+        );
+      }
+      await logAdminAction('Bulk Deleted Movies', `${deletable.length} movies`);
+      setStatusMsg(`Deleted ${deletable.length} movies from Firebase.`);
+      setSelectedMovieIds([]);
+    } catch (err) {
+      setErrorMsg(err.message || 'Bulk delete failed.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const writeMoviesBatchToFirebase = async (moviesArray, actionLabel) => {
+    const now = Date.now();
+    const actor = user.uid;
+    const uniqueIncoming = deduplicateMovies(moviesArray);
+
+    const existingById = new Map(moviesList.map((m) => [String(m.id), m]));
+    const existingByKey = new Map();
+    for (const m of moviesList) {
+      const k = movieIdentityKey(m);
+      const existing = existingByKey.get(k);
+      if (!existing || scoreMovieForKeep(m) > scoreMovieForKeep(existing)) {
+        existingByKey.set(k, m);
+      }
+    }
+
+    const toWrite = [];
+    const staleIdsToDelete = [];
+    let addedCount = 0;
+    let updatedCount = 0;
+    let skippedCount = 0;
+
+    for (const incoming of uniqueIncoming) {
+      const sameId = existingById.get(String(incoming.id));
+      const sameKey = existingByKey.get(movieIdentityKey(incoming));
+      const prev =
+        sameId && sameKey && String(sameId.id) !== String(sameKey.id)
+          ? scoreMovieForKeep(sameKey) > scoreMovieForKeep(sameId)
+            ? sameKey
+            : sameId
+          : sameId || sameKey;
+
+      const cleanIncomingDownloads = sanitizeDownloads(incoming.downloads);
+      const cleanPrevDownloads = prev ? sanitizeDownloads(prev.downloads) : [];
+      const incomingStats = getMovieLinkStats({ downloads: cleanIncomingDownloads });
+      const prevStats = prev
+        ? getMovieLinkStats({ downloads: cleanPrevDownloads })
+        : { hasWorkingLinks: false };
+
+      const mergedDownloads = incomingStats.hasWorkingLinks
+        ? cleanIncomingDownloads
+        : prevStats.hasWorkingLinks
+        ? cleanPrevDownloads
+        : cleanIncomingDownloads;
+
+      if (sameId) {
+        const cleanSameIdDownloads = sanitizeDownloads(sameId.downloads);
+        const hadFakeLinks = hasDownloadDiff(sameId.downloads || [], cleanSameIdDownloads);
+        const needsRating = !(Number(sameId.vote_average) > 0) && Number(incoming.vote_average) > 0;
+        const needsTrailer = !sameId.trailerUrl && Boolean(incoming.trailerUrl);
+        const needsImdb = !sameId.imdb_id && Boolean(incoming.imdb_id);
+        const needsSs =
+          (!Array.isArray(sameId.screenshots) || sameId.screenshots.length === 0) &&
+          Array.isArray(incoming.screenshots) &&
+          incoming.screenshots.length > 0;
+        const isNewer = Number(incoming.updatedAt || 0) > Number(sameId.updatedAt || 0);
+        const linksChanged =
+          hadFakeLinks || hasDownloadDiff(mergedDownloads, cleanSameIdDownloads);
+
+        if (!needsRating && !needsTrailer && !needsImdb && !needsSs && !isNewer && !linksChanged) {
+          skippedCount++;
+          continue;
+        }
+        updatedCount++;
+      } else if (sameKey) {
+        updatedCount++;
+        if (String(sameKey.id) !== String(incoming.id)) {
+          staleIdsToDelete.push(String(sameKey.id));
+        }
+      } else {
+        addedCount++;
+      }
+
+      toWrite.push({
+        ...incoming,
+        id: String(incoming.id),
+        title: sanitizeText(incoming.title, 250),
+        category: sanitizeText(incoming.category, 80),
+        poster_path: sanitizePosterOrImageRef(incoming.poster_path || ''),
+        backdrop_path: sanitizePosterOrImageRef(
+          incoming.backdrop_path || incoming.poster_path || ''
+        ),
+        downloads: mergedDownloads,
+        featured: Boolean(incoming.featured || prev?.featured),
+        vote_average:
+          Number(incoming.vote_average) > 0
+            ? Number(Number(incoming.vote_average).toFixed(1))
+            : Number(prev?.vote_average || 0),
+        vote_count: Number(incoming.vote_count || prev?.vote_count || 0),
+        ratingSource: incoming.ratingSource || prev?.ratingSource || '',
+        imdb_id: incoming.imdb_id || prev?.imdb_id || '',
+        trailerUrl: incoming.trailerUrl || prev?.trailerUrl || '',
+        createdBy:
+          prev?.createdBy && !String(prev.createdBy).includes('@')
+            ? prev.createdBy
+            : actor,
+        createdAt: Number(prev?.createdAt || incoming.createdAt || now),
+        updatedBy: actor,
+        updatedAt: Math.max(Number(incoming.updatedAt || 0), now),
+      });
+    }
+
+    let autoRatedCount = 0;
+    let finalToWrite = toWrite;
+    if (toWrite.some((m) => !(Number(m.vote_average) > 0))) {
+      const enriched = await enrichMoviesWithRatings(toWrite, {
+        concurrency: 15,
+        onProgress: (done, total, found) => {
+          setStatusMsg(
+            `Auto-fetching online ratings: ${done} / ${total} (${found} found)...`
+          );
+        },
+      });
+      finalToWrite = enriched.movies;
+      autoRatedCount = enriched.ratedCount;
+    }
+
+    const batchSize = 25;
+    for (let i = 0; i < finalToWrite.length; i += batchSize) {
+      const batch = finalToWrite.slice(i, i + batchSize);
+      await Promise.all(
+        batch.map((movie) =>
+          set(ref(rtdb, `custom_movies/${movie.id}`), movie)
+        )
+      );
+      const done = Math.min(i + batch.length, finalToWrite.length);
+      setStatusMsg(`Syncing ${done} / ${finalToWrite.length} new/updated movies to Firebase...`);
+    }
+
+    await deleteMovieIdsInBatches(staleIdsToDelete);
+
+    await logAdminAction(
+      actionLabel,
+      `+${addedCount} new, ${updatedCount} updated, ${skippedCount} skipped, ${autoRatedCount} auto-rated, ${staleIdsToDelete.length} replaced`
+    );
+    return {
+      addedCount,
+      updatedCount,
+      skippedCount,
+      autoRatedCount,
+      cleanedCount: staleIdsToDelete.length,
+    };
+  };
+
+  const handleCleanDuplicates = async () => {
+    if (!adminPermissions.canDeleteMovies && !isSuperAdmin) {
+      setErrorMsg('You do not have permission to delete duplicate movies.');
+      return;
+    }
+
+    const groupsByKey = new Map();
+    for (const m of moviesList) {
+      const k = movieIdentityKey(m);
+      if (!groupsByKey.has(k)) groupsByKey.set(k, []);
+      groupsByKey.get(k).push(m);
+    }
+
+    const dupGroups = [];
+    for (const group of groupsByKey.values()) {
+      if (group.length > 1 && group.some((m) => adminPermissions.canAccessCategory(m.category))) {
+        dupGroups.push(group);
+      }
+    }
+
+    if (dupGroups.length === 0) {
+      setStatusMsg('No duplicate movies found in Firebase!');
+      return;
+    }
+
+    setSaving(true);
+    setErrorMsg('');
+    setStatusMsg('Checking working download links on duplicate movies...');
+
+    try {
+      const toProbe = [];
+      for (const group of dupGroups) {
+        for (const m of group) {
+          if (getMovieLinkStats(m).directMirrors > 0) {
+            toProbe.push(m);
+          }
+        }
+      }
+
+      const probeResults = new Map();
+      const probeBatchSize = 15;
+      for (let i = 0; i < toProbe.length; i += probeBatchSize) {
+        const batch = toProbe.slice(i, i + probeBatchSize);
+        await Promise.all(
+          batch.map(async (m) => {
+            const res = await probeMovieDirectLinks(m);
+            probeResults.set(String(m.id), res);
+          })
+        );
+        const checked = Math.min(i + batch.length, toProbe.length);
+        setStatusMsg(`Checking working links: ${checked} / ${toProbe.length}...`);
+      }
+
+      const deletable = [];
+      let noLinksOrBrokenCount = 0;
+      let redundantWorkingCount = 0;
+
+      for (const group of dupGroups) {
+        const sorted = [...group].sort((a, b) => {
+          const scoreB = scoreMovieForKeep(b, probeResults.get(String(b.id)) || null);
+          const scoreA = scoreMovieForKeep(a, probeResults.get(String(a.id)) || null);
+          return scoreB - scoreA;
+        });
+
+        for (const candidate of sorted.slice(1)) {
+          if (!adminPermissions.canAccessCategory(candidate.category)) continue;
+          const stats = getMovieLinkStats(candidate);
+          const live = probeResults.get(String(candidate.id));
+          const remainingUntested = Math.max(
+            0,
+            stats.validMirrors - (live?.verifiedBroken || 0) - (live?.verifiedWorking || 0)
+          );
+          const isWorkingCopy =
+            stats.hasWorkingLinks && ((live?.verifiedWorking || 0) > 0 || remainingUntested > 0);
+
+          if (!isWorkingCopy) {
+            noLinksOrBrokenCount++;
+          } else {
+            redundantWorkingCount++;
+          }
+          deletable.push(candidate);
+        }
+      }
+
+      if (deletable.length === 0) {
+        setStatusMsg('No accessible duplicate movies to remove.');
+        return;
+      }
+
+      setStatusMsg('');
+      const confirmLines = [
+        `Found ${deletable.length} duplicate entries across ${dupGroups.length} movies:`,
+        `• ${noLinksOrBrokenCount} without working/downloadable links (will be deleted)`,
+      ];
+      if (redundantWorkingCount > 0) {
+        confirmLines.push(
+          `• ${redundantWorkingCount} redundant duplicate copies where a better working copy is kept`
+        );
+      }
+      confirmLines.push('', 'Movies with working download links will be kept. Continue?');
+
+      if (!window.confirm(confirmLines.join('\n'))) {
+        return;
+      }
+
+      await deleteMovieIdsInBatches(
+        deletable.map((m) => m.id),
+        (done, total) => setStatusMsg(`Cleaning duplicates: ${done} / ${total}...`)
+      );
+
+      await logAdminAction(
+        'Cleaned Duplicate Movies',
+        `${deletable.length} removed (${noLinksOrBrokenCount} no-link/broken, ${redundantWorkingCount} redundant)`
+      );
+      setStatusMsg(
+        `Removed ${deletable.length} duplicates (${noLinksOrBrokenCount} without working links). Working-link movies were kept!`
+      );
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to clean duplicates.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSyncCatalogToFirebase = async (categoryOnly = false) => {
+    if (!adminPermissions.canAddMovies && !isSuperAdmin) {
+      setErrorMsg('You do not have permission to add movies to Firebase.');
+      return;
+    }
+    const targetMovies = catalogMovies.filter((m) => {
+      if (categoryOnly && movieCategoryFilter !== 'All' && m.category !== movieCategoryFilter) {
+        return false;
+      }
+      return adminPermissions.canAccessCategory(m.category);
+    });
+    if (targetMovies.length === 0) {
+      setErrorMsg('No local catalog movies match your category filter or permissions.');
+      return;
+    }
+    setSaving(true);
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const summary = await writeMoviesBatchToFirebase(
+        targetMovies,
+        categoryOnly && movieCategoryFilter !== 'All'
+          ? `Synced ${movieCategoryFilter} Catalog to Firebase`
+          : 'Synced Local Catalog to Firebase'
+      );
+      setStatusMsg(
+        `Firebase Sync Complete: ${summary.addedCount} added, ${summary.updatedCount} updated, ${summary.skippedCount} already up-to-date${
+          summary.autoRatedCount > 0 ? `, ${summary.autoRatedCount} auto-rated` : ''
+        }${summary.cleanedCount > 0 ? `, ${summary.cleanedCount} old duplicates replaced` : ''}!`
+      );
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to sync catalog to Firebase.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleImportJsonFile = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!adminPermissions.canAddMovies && !isSuperAdmin) {
+      setErrorMsg('You do not have permission to import movies.');
+      return;
+    }
+    setSaving(true);
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const text = await file.text();
+      const parsed = safeJsonParse(text, 30 * 1024 * 1024);
+      const converted = convertUploadedJsonToMovies(parsed, importCategory);
+      const allowedMovies = converted.filter((m) =>
+        adminPermissions.canAccessCategory(m.category)
+      );
+      if (allowedMovies.length === 0) {
+        setErrorMsg(
+          'No movies in this JSON matched your allowed categories.'
+        );
+        setSaving(false);
+        return;
+      }
+      const summary = await writeMoviesBatchToFirebase(
+        allowedMovies,
+        `Imported JSON (${sanitizeText(file.name, 80)})`
+      );
+      setStatusMsg(
+        `Imported "${sanitizeText(file.name, 80)}": ${summary.addedCount} new added, ${summary.updatedCount} updated, ${summary.skippedCount} skipped${
+          summary.autoRatedCount > 0 ? `, ${summary.autoRatedCount} auto-rated` : ''
+        }${summary.cleanedCount > 0 ? `, ${summary.cleanedCount} old duplicates cleaned` : ''}!`
+      );
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to import JSON file.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleExportMoviesJson = () => {
+    const dataStr = JSON.stringify(filteredMovies, null, 2);
+    const blob = new Blob([dataStr], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `filmyhub-${movieCategoryFilter.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-movies.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleAddCustomCategory = async (e) => {
+    e.preventDefault();
+    const name = sanitizeText(newCategoryName, 80);
+    if (!isSuperAdmin || !name) return;
+    if (categories.some((c) => c.toLowerCase() === name.toLowerCase())) {
+      setErrorMsg(`Category "${name}" already exists.`);
+      return;
+    }
+    try {
+      const nextCustom = [...customCategories, name];
+      await set(ref(rtdb, 'settings/categories'), nextCustom);
+      await logAdminAction('Added Category', name);
+      setNewCategoryName('');
+      setStatusMsg(`Added category "${name}"!`);
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to add category.');
+    }
+  };
+
+  const handleRemoveCustomCategory = async (catName) => {
+    if (!isSuperAdmin || DEFAULT_CATEGORIES.includes(catName)) return;
+    try {
+      const nextCustom = customCategories.filter((c) => c !== catName);
+      await set(ref(rtdb, 'settings/categories'), nextCustom);
+      await logAdminAction('Removed Category', catName);
+      if (movieCategoryFilter === catName) setMovieCategoryFilter('All');
+      setStatusMsg(`Removed custom category "${catName}".`);
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to remove category.');
+    }
+  };
+
+  const handleFetchSingleImdb = async () => {
+    const cleanTitle = sanitizeText(movieForm.title, 250);
+    if (!cleanTitle) {
+      setErrorMsg('Enter Movie Title first to fetch online rating.');
+      return;
+    }
+    setSaving(true);
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const meta = await resolveOnlineMovieMeta({
+        title: cleanTitle,
+        year: movieForm.year.trim(),
+        imdbId: movieForm.imdbId || '',
+      });
+      if (!meta || (!(meta.vote_average > 0) && !meta.trailerKey && !meta.imdb_id)) {
+        setErrorMsg(`No IMDb/TMDB match found for "${cleanTitle}".`);
+      } else {
+        setMovieForm((prev) => ({
+          ...prev,
+          rating: meta.vote_average > 0 ? String(meta.vote_average) : prev.rating,
+          imdbId: meta.imdb_id || prev.imdbId || '',
+          ratingSource: meta.vote_average > 0 ? meta.ratingSource || 'IMDb' : prev.ratingSource || '',
+          trailerUrl: prev.trailerUrl || meta.trailerKey || '',
+        }));
+        setStatusMsg(
+          `Fetched ${meta.ratingSource || 'IMDb'}: ${
+            meta.vote_average > 0 ? `${meta.vote_average}/10` : 'No score'
+          }${meta.imdb_id ? ` (${meta.imdb_id})` : ''}${meta.trailerKey ? ' + Trailer' : ''}!`
+        );
+      }
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to fetch online movie data.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleEnrichFirebaseRatings = async () => {
+    if (!adminPermissions.canEditMovies && !isSuperAdmin) {
+      setErrorMsg('You do not have permission to update movie ratings in Firebase.');
+      return;
+    }
+    const targets = filteredMovies.filter(
+      (m) => !(Number(m.vote_average) > 0) && adminPermissions.canAccessCategory(m.category)
+    );
+    if (targets.length === 0) {
+      setStatusMsg('All filtered movies already have ratings saved!');
+      return;
+    }
+    setSaving(true);
+    setErrorMsg('');
+    setStatusMsg('');
+    let updatedCount = 0;
+    try {
+      const batchSize = 15;
+      for (let i = 0; i < targets.length; i += batchSize) {
+        const batch = targets.slice(i, i + batchSize);
+        await Promise.all(
+          batch.map(async (m) => {
+            const meta = await resolveOnlineMovieMeta({
+              title: m.title,
+              year: m.year ? String(m.year) : '',
+              imdbId: m.imdb_id || '',
+            });
+            if (!meta || (!(meta.vote_average > 0) && !meta.trailerKey && !meta.imdb_id)) return;
+            const patch = {};
+            if (meta.vote_average > 0) {
+              patch.vote_average = meta.vote_average;
+              patch.ratingSource = meta.ratingSource || 'IMDb';
+              if (meta.vote_count > 0) patch.vote_count = meta.vote_count;
+              updatedCount++;
+            }
+            if (meta.imdb_id && !m.imdb_id) patch.imdb_id = meta.imdb_id;
+            if (meta.trailerKey && !m.trailerUrl) patch.trailerUrl = meta.trailerKey;
+            if (Object.keys(patch).length > 0) {
+              patch.updatedAt = Date.now();
+              await set(ref(rtdb, `custom_movies/${m.id}`), { ...m, ...patch });
+            }
+          })
+        );
+        const done = Math.min(i + batch.length, targets.length);
+        setStatusMsg(
+          `Fetching IMDb ratings: ${done} / ${targets.length} checked (${updatedCount} saved to Firebase)...`
+        );
+      }
+      await logAdminAction('Enriched IMDb Ratings in Firebase', `${updatedCount} movies`);
+      setStatusMsg(
+        `Saved ${updatedCount} real IMDb ratings directly into Firebase Realtime Database!`
+      );
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to enrich Firebase ratings.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSyncBothDatabases = async () => {
+    if (!adminPermissions.canAddMovies && !isSuperAdmin) {
+      setErrorMsg('You do not have permission to sync movies.');
+      return;
+    }
+    const targetMovies = catalogMovies.filter((m) => {
+      if (movieCategoryFilter !== 'All' && m.category !== movieCategoryFilter) {
+        return false;
+      }
+      return adminPermissions.canAccessCategory(m.category);
+    });
+    if (targetMovies.length === 0) {
+      setErrorMsg('No catalog movies match your current category filter or permissions.');
+      return;
+    }
+    setSaving(true);
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const summary = await writeMoviesBatchToFirebase(
+        targetMovies,
+        movieCategoryFilter !== 'All'
+          ? `Synced ${movieCategoryFilter} to Firebase + Turso`
+          : 'Synced Full Catalog to Firebase + Turso'
+      );
+      if (isTursoConfigured()) {
+        await syncMoviesBatchToTurso(targetMovies, (done, total) => {
+          setStatusMsg(`Firebase done! Syncing ${done} / ${total} movies to Turso...`);
+        });
+        setStatusMsg(
+          `Synced Firebase (+${summary.addedCount} new, ${summary.updatedCount} updated, ${summary.skippedCount} skipped${
+            summary.autoRatedCount > 0 ? `, ${summary.autoRatedCount} auto-rated` : ''
+          }${summary.cleanedCount > 0 ? `, ${summary.cleanedCount} duplicates replaced` : ''}) & Turso (${targetMovies.length} movies)!`
+        );
+      } else {
+        setStatusMsg(
+          `Synced Firebase (+${summary.addedCount} new, ${summary.updatedCount} updated, ${summary.skippedCount} skipped${
+            summary.autoRatedCount > 0 ? `, ${summary.autoRatedCount} auto-rated` : ''
+          }${summary.cleanedCount > 0 ? `, ${summary.cleanedCount} duplicates replaced` : ''})!`
+        );
+      }
+    } catch (err) {
+      setErrorMsg(err.message || 'Dual database sync failed.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSyncAllToTurso = async () => {
+    if (!isTursoConfigured()) {
+      setErrorMsg(
+        'Browser Turso proxy is disabled for security. Run "npm run sync-turso" in terminal or configure VITE_TURSO_PROXY_URL.'
+      );
+      return;
+    }
+    const allToSync = mergeWithCatalog(moviesList, catalogMovies).filter((m) =>
+      movieCategoryFilter === 'All' ? true : m.category === movieCategoryFilter
+    );
+    if (allToSync.length === 0) {
+      setErrorMsg('No movies found to sync to Turso.');
+      return;
+    }
+    setSaving(true);
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await syncMoviesBatchToTurso(allToSync, (done, total) => {
+        setStatusMsg(`Syncing ${done} / ${total} movies to Turso...`);
+      });
+      setStatusMsg(`Synced ${allToSync.length} movies to Turso backup database!`);
+    } catch (err) {
+      setErrorMsg(err.message || 'Turso sync failed.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Super Admin actions
+  const handleGrantAdmin = async (e) => {
+    e.preventDefault();
+    const cleanUid = sanitizeText(newAdminUid, 128);
+    if (!isSuperAdmin || !cleanUid) return;
+    if (!isValidFirebaseUid(cleanUid)) {
+      setErrorMsg('Please enter a valid Firebase UID (10-128 alphanumeric/-/_ characters).');
+      return;
+    }
+    const targetEmail = sanitizeText(newAdminEmail, 160).toLowerCase();
+    if (targetEmail && !isValidEmail(targetEmail)) {
+      setErrorMsg('Please enter a valid admin email address.');
+      return;
+    }
+    if (
+      newAdminRole === 'sub_admin' &&
+      newAdminCategoryAccess === 'specific' &&
+      !Object.values(newAdminAllowedCategories).some(Boolean)
+    ) {
+      setErrorMsg('Select at least one category for category-wise Sub-Admin access.');
+      return;
+    }
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const catAccess = newAdminRole === 'super_admin' ? 'all' : newAdminCategoryAccess;
+      await set(ref(rtdb, `admins/${cleanUid}`), {
+        uid: cleanUid,
+        email: targetEmail,
+        displayName: sanitizeText(newAdminName || targetEmail || 'Sub-Admin', 120),
+        phone: sanitizeText(newAdminPhone, 40),
+        notes: sanitizeText(newAdminNotes, 300),
+        role: newAdminRole === 'super_admin' ? 'super_admin' : 'sub_admin',
+        active: true,
+        categoryAccess: catAccess,
+        allowedCategories: catAccess === 'specific' ? newAdminAllowedCategories : {},
+        permissions:
+          newAdminRole === 'super_admin'
+            ? {
+                canAddMovies: true,
+                canEditMovies: true,
+                canDeleteMovies: true,
+                canViewAnalytics: true,
+              }
+            : newAdminPerms,
+        addedBy: user.uid,
+        addedByEmail: user.email || '',
+        createdAt: Date.now(),
+      });
+      await logAdminAction(
+        `Granted ${newAdminRole} (${catAccess})`,
+        targetEmail || newAdminUid.trim()
+      );
+      setStatusMsg(`Granted ${newAdminRole.replace('_', ' ')} access!`);
+      setNewAdminUid('');
+      setNewAdminEmail('');
+      setNewAdminName('');
+      setNewAdminPhone('');
+      setNewAdminNotes('');
+      setNewAdminCategoryAccess('all');
+      setNewAdminAllowedCategories({});
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to grant admin access.');
+    }
+  };
+
+  const handleToggleAdminActive = async (adm) => {
+    if (!isSuperAdmin || adm.uid === user.uid) return;
+    await update(ref(rtdb, `admins/${adm.uid}`), { active: !adm.active });
+    await logAdminAction(
+      adm.active ? 'Paused Admin' : 'Activated Admin',
+      adm.email || adm.uid
+    );
+  };
+
+  const handleToggleSubAdminPerm = async (adm, permKey) => {
+    if (!isSuperAdmin || adm.uid === user.uid || adm.role === 'super_admin') return;
+    const current = adm.permissions || {
+      canAddMovies: true,
+      canEditMovies: true,
+      canDeleteMovies: false,
+      canViewAnalytics: true,
+    };
+    const updatedVal = !current[permKey];
+    await update(ref(rtdb, `admins/${adm.uid}/permissions`), {
+      [permKey]: updatedVal,
+    });
+    await logAdminAction(`Updated ${permKey}=${updatedVal}`, adm.email || adm.uid);
+  };
+
+  const handleToggleAdminCategoryMode = async (adm) => {
+    if (!isSuperAdmin || adm.uid === user.uid || adm.role === 'super_admin') return;
+    const nextMode = adm.categoryAccess === 'specific' ? 'all' : 'specific';
+    const patch = { categoryAccess: nextMode };
+    if (nextMode === 'specific' && !Object.values(adm.allowedCategories || {}).some(Boolean)) {
+      patch.allowedCategories = { [categories[0] || 'Bollywood']: true };
+    }
+    await update(ref(rtdb, `admins/${adm.uid}`), patch);
+    await logAdminAction(`Category Access -> ${nextMode}`, adm.email || adm.uid);
+  };
+
+  const handleToggleAdminCategoryItem = async (adm, catName) => {
+    if (!isSuperAdmin || adm.uid === user.uid || adm.role === 'super_admin') return;
+    const currentVal = Boolean(adm.allowedCategories?.[catName]);
+    await update(ref(rtdb, `admins/${adm.uid}`), {
+      categoryAccess: 'specific',
+    });
+    await update(ref(rtdb, `admins/${adm.uid}/allowedCategories`), {
+      [catName]: !currentVal,
+    });
+    await logAdminAction(
+      `Category ${catName}=${!currentVal}`,
+      adm.email || adm.uid
+    );
+  };
+
+  const handleChangeAdminRole = async (adm) => {
+    if (!isSuperAdmin || adm.uid === user.uid) return;
+    const nextRole = adm.role === 'super_admin' ? 'sub_admin' : 'super_admin';
+    await update(ref(rtdb, `admins/${adm.uid}`), { role: nextRole });
+    await logAdminAction(`Changed Role to ${nextRole}`, adm.email || adm.uid);
+  };
+
+  const handleRemoveAdmin = async (adm) => {
+    if (!isSuperAdmin || adm.uid === user.uid) return;
+    await remove(ref(rtdb, `admins/${adm.uid}`));
+    await logAdminAction('Removed Admin', adm.email || adm.uid);
+  };
+
+  const handleClearAdminLogs = async () => {
+    if (!isSuperAdmin) return;
+    if (!window.confirm('Clear all admin activity logs?')) return;
+    await remove(ref(rtdb, 'admin_logs'));
+    setStatusMsg('Cleared admin activity logs.');
+  };
+
+  return (
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6">
+      {/* Top Admin Header */}
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-[#131722] border border-white/10 p-5">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2.5">
+            <h1 className="font-['Outfit',sans-serif] text-2xl font-extrabold text-white">
+              Admin Portal
+            </h1>
+            <span
+              className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-bold uppercase ${
+                isSuperAdmin
+                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                  : 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+              }`}
+            >
+              <ShieldCheck size={13} />
+              {isSuperAdmin ? 'Super Admin' : 'Sub-Admin'}
+            </span>
+          </div>
+          <p className="text-xs text-slate-400">
+            Signed in as {user.email} •{' '}
+            <span className={isTursoConfigured() ? 'text-emerald-400' : 'text-cyan-400'}>
+              {isTursoConfigured()
+                ? 'Turso Backup: Proxy Connected'
+                : 'Turso Backup: Server CLI Mode (npm run sync-turso)'}
+            </span>
+          </p>
+          <div className="flex flex-wrap gap-1.5 pt-1">
+            <span className="px-2 py-0.5 rounded bg-white/5 text-[11px] text-slate-300">
+              Add: {adminPermissions.canAddMovies ? 'Yes' : 'No'}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-white/5 text-[11px] text-slate-300">
+              Edit: {adminPermissions.canEditMovies ? 'Yes' : 'No'}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-white/5 text-[11px] text-slate-300">
+              Delete: {adminPermissions.canDeleteMovies ? 'Yes' : 'No'}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-white/5 text-[11px] text-slate-300">
+              Analytics: {adminPermissions.canViewAnalytics ? 'Yes' : 'No'}
+            </span>
+            <span className="px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 text-[11px] text-cyan-300">
+              Categories:{' '}
+              {adminPermissions.categoryAccess === 'all'
+                ? 'All'
+                : accessibleCategories.join(', ') || 'None'}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setTab('movies')}
+            className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer ${
+              tab === 'movies'
+                ? 'bg-red-600 text-white'
+                : 'bg-white/10 text-slate-300 hover:bg-white/15'
+            }`}
+          >
+            <Film size={15} /> Movies ({moviesList.length})
+          </button>
+
+          {adminPermissions.canViewAnalytics && (
+            <button
+              type="button"
+              onClick={() => setTab('analytics')}
+              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer ${
+                tab === 'analytics'
+                  ? 'bg-red-600 text-white'
+                  : 'bg-white/10 text-slate-300 hover:bg-white/15'
+              }`}
+            >
+              <BarChart3 size={15} /> Analytics
+            </button>
+          )}
+
+          {isSuperAdmin && (
+            <button
+              type="button"
+              onClick={() => setTab('admins')}
+              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer ${
+                tab === 'admins'
+                  ? 'bg-red-600 text-white'
+                  : 'bg-white/10 text-slate-300 hover:bg-white/15'
+              }`}
+            >
+              <Users size={15} /> Manage Admins ({adminsList.length})
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={logout}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-sm text-white cursor-pointer"
+          >
+            <LogOut size={15} /> Sign Out
+          </button>
+        </div>
+      </div>
+
+      {statusMsg && (
+        <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3.5 text-sm text-emerald-200">
+          {statusMsg}
+        </div>
+      )}
+      {errorMsg && (
+        <div className="rounded-xl border border-red-500/40 bg-red-500/10 p-3.5 text-sm text-red-200">
+          {errorMsg}
+        </div>
+      )}
+
+      {tab === 'movies' && (
+        <div className="space-y-6">
+          {/* Quick Movies Overview Strip */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                setMovieCategoryFilter('All');
+                setMovieSort('latest');
+              }}
+              className="text-left rounded-xl bg-[#131722] border border-white/10 hover:border-white/25 p-3.5 transition cursor-pointer"
+            >
+              <div className="text-[11px] text-slate-400">Total Published</div>
+              <div className="text-xl font-extrabold text-white mt-0.5">
+                {movieStatsSummary.total}
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMovieSort('featured')}
+              className="text-left rounded-xl bg-[#131722] border border-white/10 hover:border-amber-500/40 p-3.5 transition cursor-pointer"
+            >
+              <div className="text-[11px] text-slate-400">Featured Hero</div>
+              <div className="text-xl font-extrabold text-amber-400 mt-0.5">
+                {movieStatsSummary.featuredCount}
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMovieSort('drafts')}
+              className="text-left rounded-xl bg-[#131722] border border-white/10 hover:border-cyan-500/40 p-3.5 transition cursor-pointer"
+            >
+              <div className="text-[11px] text-slate-400">Drafts (Hidden)</div>
+              <div className="text-xl font-extrabold text-cyan-400 mt-0.5">
+                {movieStatsSummary.draftCount}
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMovieSort('missing_links')}
+              className="text-left rounded-xl bg-[#131722] border border-white/10 hover:border-red-500/40 p-3.5 transition cursor-pointer"
+            >
+              <div className="text-[11px] text-slate-400">Missing Links</div>
+              <div className="text-xl font-extrabold text-red-400 mt-0.5">
+                {movieStatsSummary.missingLinksCount}
+              </div>
+            </button>
+          </div>
+
+          <div className="grid lg:grid-cols-[1.1fr_0.9fr] gap-6 items-start">
+            {/* Add / Edit Movie Form */}
+            <form
+              onSubmit={handleSaveMovie}
+              className="rounded-2xl bg-[#131722] border border-white/10 p-5 sm:p-6 space-y-5"
+            >
+              <div className="flex items-center justify-between">
+                <h2 className="font-['Outfit',sans-serif] text-xl font-bold text-white">
+                  {editingMovieId ? 'Edit Movie' : 'Add New Movie'}
+                </h2>
+                {editingMovieId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingMovieId(null);
+                      setMovieForm({
+                        ...INITIAL_MOVIE_FORM,
+                        category: accessibleCategories[0] || 'Bollywood',
+                      });
+                    }}
+                    className="text-xs text-slate-400 hover:text-white underline cursor-pointer"
+                  >
+                    Cancel Edit
+                  </button>
+                )}
+              </div>
+
+              {accessibleCategories.length === 0 && (
+                <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
+                  No categories are assigned to your Sub-Admin account yet. Ask the Super Admin to assign category access.
+                </div>
+              )}
+
+              <div className="grid sm:grid-cols-2 gap-3">
+                <input
+                  type="text"
+                  required
+                  placeholder="Movie Title *"
+                  value={movieForm.title}
+                  onChange={(e) => setMovieForm({ ...movieForm, title: e.target.value })}
+                  className="rounded-xl bg-[#0b0d13] border border-white/10 px-3.5 py-2.5 text-sm text-white outline-none focus:border-red-500"
+                />
+                <input
+                  type="number"
+                  placeholder="Release Year (e.g. 2026)"
+                  value={movieForm.year}
+                  onChange={(e) => setMovieForm({ ...movieForm, year: e.target.value })}
+                  className="rounded-xl bg-[#0b0d13] border border-white/10 px-3.5 py-2.5 text-sm text-white outline-none focus:border-red-500"
+                />
+                <select
+                  value={effectiveFormCategory}
+                  onChange={(e) => setMovieForm({ ...movieForm, category: e.target.value })}
+                  disabled={accessibleCategories.length === 0}
+                  className="rounded-xl bg-[#0b0d13] border border-white/10 px-3.5 py-2.5 text-sm text-white outline-none focus:border-red-500"
+                >
+                  {accessibleCategories.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  placeholder="Genres (e.g. Action, Thriller)"
+                  value={movieForm.genresText}
+                  onChange={(e) => setMovieForm({ ...movieForm, genresText: e.target.value })}
+                  className="rounded-xl bg-[#0b0d13] border border-white/10 px-3.5 py-2.5 text-sm text-white outline-none focus:border-red-500"
+                />
+                <input
+                  type="text"
+                  placeholder="Audio (e.g. Dual Audio [Hindi + English])"
+                  value={movieForm.audio}
+                  onChange={(e) => setMovieForm({ ...movieForm, audio: e.target.value })}
+                  className="rounded-xl bg-[#0b0d13] border border-white/10 px-3.5 py-2.5 text-sm text-white outline-none focus:border-red-500"
+                />
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    placeholder="Runtime (2h 15m)"
+                    value={movieForm.runtime}
+                    onChange={(e) => setMovieForm({ ...movieForm, runtime: e.target.value })}
+                    className="rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2.5 text-sm text-white outline-none focus:border-red-500"
+                  />
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      placeholder="Auto IMDb (if blank)"
+                      value={movieForm.rating}
+                      onChange={(e) => setMovieForm({ ...movieForm, rating: e.target.value })}
+                      className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2.5 text-sm text-white outline-none focus:border-red-500"
+                    />
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={handleFetchSingleImdb}
+                      className="px-2.5 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[11px] font-bold shrink-0 cursor-pointer disabled:opacity-50"
+                      title="Auto-fetch IMDb rating & trailer"
+                    >
+                      IMDb
+                    </button>
+                  </div>
+                </div>
+                <input
+                  type="text"
+                  placeholder="Director"
+                  value={movieForm.director}
+                  onChange={(e) => setMovieForm({ ...movieForm, director: e.target.value })}
+                  className="rounded-xl bg-[#0b0d13] border border-white/10 px-3.5 py-2.5 text-sm text-white outline-none focus:border-red-500"
+                />
+                <input
+                  type="text"
+                  placeholder="Cast (comma separated)"
+                  value={movieForm.castText}
+                  onChange={(e) => setMovieForm({ ...movieForm, castText: e.target.value })}
+                  className="rounded-xl bg-[#0b0d13] border border-white/10 px-3.5 py-2.5 text-sm text-white outline-none focus:border-red-500"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[#0b0d13] border border-white/10 px-3.5 py-2.5 text-xs">
+                <label className="inline-flex items-center gap-2 text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(movieForm.featured)}
+                    onChange={(e) =>
+                      setMovieForm({ ...movieForm, featured: e.target.checked })
+                    }
+                  />
+                  Pin as Featured Hero Banner
+                </label>
+                <div className="flex items-center gap-2">
+                  <span className="text-slate-400">Status:</span>
+                  <select
+                    value={movieForm.status || 'published'}
+                    onChange={(e) =>
+                      setMovieForm({ ...movieForm, status: e.target.value })
+                    }
+                    className="rounded-lg bg-[#131722] border border-white/10 px-2.5 py-1 text-xs text-white"
+                  >
+                    <option value="published">Published (Live)</option>
+                    <option value="draft">Draft (Hidden)</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Media Links */}
+              <div className="space-y-3">
+                <div className="grid sm:grid-cols-[1fr_72px] gap-3 items-center">
+                  <input
+                    type="url"
+                    placeholder="Poster Image Link (https://...)"
+                    value={movieForm.posterUrl}
+                    onChange={(e) => setMovieForm({ ...movieForm, posterUrl: e.target.value })}
+                    className="rounded-xl bg-[#0b0d13] border border-white/10 px-3.5 py-2.5 text-sm text-white outline-none focus:border-red-500"
+                  />
+                  {movieForm.posterUrl && (
+                    <img
+                      src={movieForm.posterUrl}
+                      alt="Preview"
+                      className="w-16 h-24 object-cover rounded-lg border border-white/15"
+                    />
+                  )}
+                </div>
+                <input
+                  type="url"
+                  placeholder="Backdrop Image Link (optional https://...)"
+                  value={movieForm.backdropUrl}
+                  onChange={(e) => setMovieForm({ ...movieForm, backdropUrl: e.target.value })}
+                  className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3.5 py-2.5 text-sm text-white outline-none focus:border-red-500"
+                />
+                <textarea
+                  rows={2}
+                  placeholder="Screenshot URLs (one per line or comma separated, optional)"
+                  value={movieForm.screenshotsText}
+                  onChange={(e) =>
+                    setMovieForm({ ...movieForm, screenshotsText: e.target.value })
+                  }
+                  className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3.5 py-2 text-sm text-white outline-none focus:border-red-500"
+                />
+                <input
+                  type="text"
+                  placeholder="YouTube Trailer Link or Video ID (e.g. https://youtu.be/...)"
+                  value={movieForm.trailerUrl}
+                  onChange={(e) => setMovieForm({ ...movieForm, trailerUrl: e.target.value })}
+                  className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3.5 py-2.5 text-sm text-white outline-none focus:border-red-500"
+                />
+                <textarea
+                  rows={3}
+                  placeholder="Movie Overview / Storyline..."
+                  value={movieForm.overview}
+                  onChange={(e) => setMovieForm({ ...movieForm, overview: e.target.value })}
+                  className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3.5 py-2.5 text-sm text-white outline-none focus:border-red-500"
+                />
+              </div>
+
+              {/* Quality-Wise Multi-Mirror Download Links */}
+              <div className="space-y-3 pt-2 border-t border-white/10">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                    <Layers size={16} className="text-amber-400" />
+                    Download Links by Quality (Multi-Mirror)
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={addQualityBlock}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-semibold text-white cursor-pointer"
+                  >
+                    <Plus size={14} /> Add Quality
+                  </button>
+                </div>
+
+                {movieForm.downloads.map((qBlock, qIdx) => (
+                  <div
+                    key={qIdx}
+                    className="rounded-xl bg-[#0b0d13] border border-white/10 p-4 space-y-3"
+                  >
+                    <div className="grid grid-cols-3 gap-2">
+                      <input
+                        type="text"
+                        placeholder="Quality (e.g. 720p)"
+                        value={qBlock.quality}
+                        onChange={(e) => updateQualityField(qIdx, 'quality', e.target.value)}
+                        className="rounded-lg bg-[#131722] border border-white/10 px-2.5 py-2 text-xs text-white"
+                      />
+                      <input
+                        type="text"
+                        placeholder="Size (1.1 GB)"
+                        value={qBlock.size}
+                        onChange={(e) => updateQualityField(qIdx, 'size', e.target.value)}
+                        className="rounded-lg bg-[#131722] border border-white/10 px-2.5 py-2 text-xs text-white"
+                      />
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          placeholder="Codec"
+                          value={qBlock.codec}
+                          onChange={(e) => updateQualityField(qIdx, 'codec', e.target.value)}
+                          className="w-full rounded-lg bg-[#131722] border border-white/10 px-2.5 py-2 text-xs text-white"
+                        />
+                        {movieForm.downloads.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => removeQualityBlock(qIdx)}
+                            className="p-2 rounded-lg bg-red-500/15 text-red-400 hover:bg-red-500/25 cursor-pointer"
+                            title="Remove quality"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="space-y-2">
+                      {(qBlock.mirrors || []).map((mirror, mIdx) => (
+                        <div key={mIdx} className="grid sm:grid-cols-[150px_1fr_auto] gap-2">
+                          <input
+                            type="text"
+                            placeholder="Server Name"
+                            value={mirror.label}
+                            onChange={(e) =>
+                              updateMirrorField(qIdx, mIdx, 'label', e.target.value)
+                            }
+                            className="rounded-lg bg-[#131722] border border-white/10 px-2.5 py-1.5 text-xs text-white"
+                          />
+                          <input
+                            type="url"
+                            placeholder="Download URL (https://...)"
+                            value={mirror.url}
+                            onChange={(e) =>
+                              updateMirrorField(qIdx, mIdx, 'url', e.target.value)
+                            }
+                            className="rounded-lg bg-[#131722] border border-white/10 px-2.5 py-1.5 text-xs text-white"
+                          />
+                          {(qBlock.mirrors || []).length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => removeMirrorFromQuality(qIdx, mIdx)}
+                              className="p-1.5 rounded-lg bg-white/5 hover:bg-red-500/20 text-slate-400 hover:text-red-400 cursor-pointer"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                      <button
+                        type="button"
+                        onClick={() => addMirrorToQuality(qIdx)}
+                        className="text-xs text-cyan-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Plus size={12} /> Add Backup Mirror Link
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <button
+                type="submit"
+                disabled={saving || accessibleCategories.length === 0}
+                className="w-full py-3 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white font-bold text-sm cursor-pointer"
+              >
+                {saving ? 'Saving...' : editingMovieId ? 'Update Movie' : 'Publish Movie Live'}
+              </button>
+            </form>
+
+            {/* Published Movies List + Search + Category Tools */}
+            <div className="space-y-4">
+              <div className="rounded-2xl bg-[#131722] border border-white/10 p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="font-['Outfit',sans-serif] text-lg font-bold text-white">
+                    Published Movies ({filteredMovies.length}
+                    {filteredMovies.length !== moviesList.length ? ` / ${moviesList.length}` : ''})
+                  </h2>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={saving || catalogMovies.length === 0}
+                      onClick={() => handleSyncCatalogToFirebase(movieCategoryFilter !== 'All')}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                      title="Sync local catalog movies to Firebase RTDB"
+                    >
+                      {movieCategoryFilter === 'All'
+                        ? `Sync Catalog (${catalogMovies.length})`
+                        : `Sync ${movieCategoryFilter} (${
+                            catalogMovies.filter((m) => m.category === movieCategoryFilter).length
+                          })`}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={filteredMovies.length === 0}
+                      onClick={handleExportMoviesJson}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-slate-200 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                      title="Export current filtered list as JSON"
+                    >
+                      <Download size={12} /> Export
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving || (moviesList.length === 0 && catalogMovies.length === 0)}
+                      onClick={handleSyncAllToTurso}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                    >
+                      Sync Turso
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving || catalogMovies.length === 0}
+                      onClick={handleSyncBothDatabases}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                      title="Sync catalog to both Firebase Realtime Database and Turso"
+                    >
+                      Sync Both DB
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving || filteredMovies.length === 0}
+                      onClick={handleEnrichFirebaseRatings}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-yellow-500/20 hover:bg-yellow-500/30 border border-yellow-500/40 text-yellow-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                      title="Fetch & save real IMDb ratings for filtered movies into Firebase"
+                    >
+                      <Star size={11} /> Fetch IMDb Ratings
+                    </button>
+                    {duplicateRemoteMovies.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={handleCleanDuplicates}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-red-500/20 hover:bg-red-500/30 border border-red-500/40 text-red-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                        title="Keep copies with working download links and remove duplicates without working links"
+                      >
+                        <Trash2 size={11} /> Clean Duplicates ({duplicateRemoteMovies.length})
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Search + Sort Bar */}
+                <div className="grid sm:grid-cols-[1fr_auto] gap-2">
+                  <div className="relative">
+                    <Search
+                      size={14}
+                      className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
+                    />
+                    <input
+                      type="text"
+                      value={movieSearch}
+                      onChange={(e) => setMovieSearch(e.target.value)}
+                      placeholder="Search movies by title, year, audio, ID..."
+                      className="w-full rounded-xl bg-[#0b0d13] border border-white/10 pl-8 pr-8 py-2 text-xs text-white outline-none focus:border-red-500"
+                    />
+                    {movieSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setMovieSearch('')}
+                        aria-label="Clear movie search"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        <X size={13} />
+                      </button>
+                    )}
+                  </div>
+                  <select
+                    value={movieSort}
+                    onChange={(e) => setMovieSort(e.target.value)}
+                    aria-label="Sort or filter movies"
+                    className="rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-xs text-slate-200 outline-none focus:border-red-500"
+                  >
+                    <option value="latest">Sort: Latest Added</option>
+                    <option value="title">Sort: Title (A–Z)</option>
+                    <option value="year">Sort: Release Year</option>
+                    <option value="rating">Sort: Top Rated</option>
+                    <option value="featured">Filter: Featured Only</option>
+                    <option value="drafts">Filter: Drafts Only</option>
+                    <option value="missing_links">Filter: Missing Links</option>
+                  </select>
+                </div>
+
+                {/* Category-wise Filter Pills */}
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setMovieCategoryFilter('All')}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-semibold cursor-pointer border ${
+                      movieCategoryFilter === 'All'
+                        ? 'bg-red-600 border-red-500 text-white'
+                        : 'bg-[#0b0d13] border-white/10 text-slate-300 hover:border-white/25'
+                    }`}
+                  >
+                    All ({moviesList.length})
+                  </button>
+                  {categories.map((cat) => {
+                    const count = categoryCounts[cat] || 0;
+                    const active = movieCategoryFilter === cat;
+                    const hasAccess = adminPermissions.canAccessCategory(cat);
+                    return (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setMovieCategoryFilter(cat)}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold cursor-pointer border ${
+                          active
+                            ? 'bg-red-600 border-red-500 text-white'
+                            : 'bg-[#0b0d13] border-white/10 text-slate-300 hover:border-white/25'
+                        }`}
+                      >
+                        {!hasAccess && <Lock size={10} className="text-amber-400" />}
+                        {cat} ({count})
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Import JSON (Category-wise) */}
+                {(adminPermissions.canAddMovies || isSuperAdmin) && (
+                  <div className="rounded-xl bg-[#0b0d13] border border-white/10 p-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[11px] font-semibold text-slate-300">
+                        Import JSON:
+                      </span>
+                      <select
+                        value={importCategory}
+                        onChange={(e) => setImportCategory(e.target.value)}
+                        className="rounded-lg bg-[#131722] border border-white/10 px-2 py-1 text-[11px] text-slate-200"
+                      >
+                        <option value="">Auto-detect category</option>
+                        {accessibleCategories.map((c) => (
+                          <option key={c} value={c}>
+                            Force: {c}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept=".json,application/json"
+                        onChange={handleImportJsonFile}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        disabled={saving || accessibleCategories.length === 0}
+                        onClick={() => fileInputRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        <Upload size={12} /> Upload database.json
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Bulk Selection & Actions Bar */}
+                {filteredMovies.length > 0 && (
+                  <div className="rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <button
+                      type="button"
+                      onClick={handleSelectAllFiltered}
+                      className="text-slate-300 hover:text-white font-semibold cursor-pointer"
+                    >
+                      {selectedMovieIds.length > 0
+                        ? `Selected (${selectedMovieIds.length}) — Toggle All`
+                        : 'Select All Filtered'}
+                    </button>
+                    {selectedMovieIds.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {adminPermissions.canEditMovies && accessibleCategories.length > 0 && (
+                          <>
+                            <select
+                              value={bulkMoveCategory || accessibleCategories[0]}
+                              onChange={(e) => setBulkMoveCategory(e.target.value)}
+                              className="rounded-lg bg-[#131722] border border-white/10 px-2 py-1 text-[11px] text-white"
+                            >
+                              {accessibleCategories.map((c) => (
+                                <option key={c} value={c}>
+                                  Move to: {c}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={handleBulkMoveCategory}
+                              className="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 text-[11px] font-bold cursor-pointer"
+                            >
+                              Apply Move
+                            </button>
+                          </>
+                        )}
+                        {adminPermissions.canDeleteMovies && (
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={handleBulkDeleteMovies}
+                            className="px-2.5 py-1 rounded-lg bg-red-500/20 hover:bg-red-500/30 text-red-300 text-[11px] font-bold cursor-pointer"
+                          >
+                            Delete Selected
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {filteredMovies.length === 0 ? (
+                  <p className="text-sm text-slate-400">
+                    {moviesList.length === 0
+                      ? 'No custom movies published yet. Add a movie or click Sync Catalog!'
+                      : 'No movies match your current search or category filter.'}
+                  </p>
+                ) : (
+                  <div className="space-y-2.5 max-h-[68vh] overflow-y-auto pr-1">
+                    {filteredMovies.slice(0, adminVisibleCount).map((m) => {
+                      const canManageCategory = adminPermissions.canAccessCategory(m.category);
+                      const isSelected = selectedMovieIds.includes(m.id);
+                      const hasLinks = getMovieLinkStats(m).hasWorkingLinks;
+                      return (
+                        <div
+                          key={m.id}
+                          className={`flex gap-2.5 items-center rounded-xl bg-[#0b0d13] border p-2.5 ${
+                            isSelected ? 'border-red-500/60' : 'border-white/10'
+                          }`}
+                        >
+                          {canManageCategory && (
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => toggleSelectMovie(m.id)}
+                              aria-label={`Select ${m.title}`}
+                              className="shrink-0 cursor-pointer"
+                            />
+                          )}
+                          <div className="w-11 h-16 rounded-lg bg-slate-800 overflow-hidden shrink-0">
+                            {m.poster_path && (
+                              <img
+                                src={m.poster_path}
+                                alt={m.title}
+                                className="w-full h-full object-cover"
+                              />
+                            )}
+                          </div>
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-sm font-bold text-white truncate">
+                                {m.title}
+                              </span>
+                              {m.featured && (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-bold shrink-0">
+                                  HERO
+                                </span>
+                              )}
+                              {m.status === 'draft' && (
+                                <span className="px-1.5 py-0.5 rounded bg-slate-600/40 text-slate-300 text-[10px] font-bold shrink-0">
+                                  DRAFT
+                                </span>
+                              )}
+                              {!hasLinks && (
+                                <span className="px-1.5 py-0.5 rounded bg-red-500/20 text-red-300 text-[10px] font-bold shrink-0">
+                                  NO LINKS
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-xs text-slate-400 truncate">
+                              {m.year} • {m.category} • {(m.downloads || []).length} qualities
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <Link
+                              to={`/movie/${m.id}`}
+                              className="p-1.5 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300"
+                              title="Open movie page"
+                            >
+                              <ExternalLink size={13} />
+                            </Link>
+                            {canManageCategory ? (
+                              <>
+                                {adminPermissions.canEditMovies && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleToggleFeatured(m)}
+                                    className={`p-1.5 rounded-lg cursor-pointer ${
+                                      m.featured
+                                        ? 'bg-amber-500/20 text-amber-300'
+                                        : 'bg-white/5 hover:bg-white/15 text-slate-400'
+                                    }`}
+                                    title={m.featured ? 'Unpin Hero' : 'Pin as Featured Hero'}
+                                  >
+                                    <Star
+                                      size={13}
+                                      fill={m.featured ? 'currentColor' : 'none'}
+                                    />
+                                  </button>
+                                )}
+                                {adminPermissions.canAddMovies && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDuplicateMovie(m)}
+                                    className="p-1.5 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 cursor-pointer"
+                                    title="Duplicate movie into form"
+                                  >
+                                    <Copy size={13} />
+                                  </button>
+                                )}
+                                {adminPermissions.canEditMovies && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleEditMovie(m)}
+                                    className="p-1.5 rounded-lg bg-white/5 hover:bg-white/15 text-cyan-300 cursor-pointer"
+                                    title="Edit movie"
+                                  >
+                                    <Edit3 size={13} />
+                                  </button>
+                                )}
+                                {adminPermissions.canDeleteMovies && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleDeleteMovie(m.id, m.title, m.category)
+                                    }
+                                    className="p-1.5 rounded-lg bg-white/5 hover:bg-red-500/20 text-red-400 cursor-pointer"
+                                    title="Delete movie"
+                                  >
+                                    <Trash2 size={13} />
+                                  </button>
+                                )}
+                              </>
+                            ) : (
+                              <span
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/5 text-slate-500 text-[10px]"
+                                title={`Restricted: No access to ${m.category}`}
+                              >
+                                <Lock size={11} /> Restricted
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                    {adminVisibleCount < filteredMovies.length && (
+                      <button
+                        type="button"
+                        onClick={() => setAdminVisibleCount((c) => c + 50)}
+                        className="w-full py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 cursor-pointer"
+                      >
+                        Load More ({filteredMovies.length - adminVisibleCount} remaining)
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Super Admin Category Manager */}
+              {isSuperAdmin && (
+                <div className="rounded-2xl bg-[#131722] border border-white/10 p-5 space-y-3">
+                  <h3 className="font-['Outfit',sans-serif] text-base font-bold text-white flex items-center gap-2">
+                    <FolderPlus size={16} className="text-amber-400" />
+                    Manage Categories ({categories.length})
+                  </h3>
+                  <form onSubmit={handleAddCustomCategory} className="flex gap-2">
+                    <input
+                      type="text"
+                      value={newCategoryName}
+                      onChange={(e) => setNewCategoryName(e.target.value)}
+                      placeholder="New category name (e.g. Korean Drama)"
+                      className="flex-1 rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-xs text-white outline-none focus:border-red-500"
+                    />
+                    <button
+                      type="submit"
+                      className="px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold cursor-pointer"
+                    >
+                      Add Category
+                    </button>
+                  </form>
+                  <div className="flex flex-wrap gap-1.5">
+                    {categories.map((cat) => {
+                      const isDefault = DEFAULT_CATEGORIES.includes(cat);
+                      return (
+                        <span
+                          key={cat}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#0b0d13] border border-white/10 text-[11px] text-slate-200"
+                        >
+                          {cat}
+                          {!isDefault && (
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveCustomCategory(cat)}
+                              className="text-red-400 hover:text-red-300 cursor-pointer"
+                              title={`Remove ${cat}`}
+                            >
+                              <X size={11} />
+                            </button>
+                          )}
+                        </span>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tab === 'analytics' && (() => {
+        const todayKey = getTodayKey();
+        const allDates = Array.from(
+          new Set([...Object.keys(dailyStats), ...Object.keys(visitorsByDay)])
+        ).sort((a, b) => b.localeCompare(a));
+
+        const todayUnique = Object.keys(visitorsByDay[todayKey] || {}).length;
+        const todayViews = dailyStats[todayKey]?.pageViews || 0;
+        const todayDownloads = dailyStats[todayKey]?.downloads || 0;
+
+        const totalViews = Object.values(dailyStats).reduce(
+          (sum, d) => sum + Number(d?.pageViews || 0),
+          0
+        );
+        const totalDownloads = Object.values(dailyStats).reduce(
+          (sum, d) => sum + Number(d?.downloads || 0),
+          0
+        );
+        const totalVisitorSessions = Object.values(visitorsByDay).reduce(
+          (sum, v) => sum + Object.keys(v || {}).length,
+          0
+        );
+
+        const topMovies = Object.values(movieStats).sort(
+          (a, b) => Number(b?.views || 0) - Number(a?.views || 0)
+        );
+
+        const deleteDayRecord = async (dateKey) => {
+          if (!isSuperAdmin) return;
+          await remove(ref(rtdb, `analytics/daily/${dateKey}`));
+          await remove(ref(rtdb, `analytics/visitors/${dateKey}`));
+          setStatusMsg(`Deleted analytics for ${dateKey}.`);
+        };
+
+        const clearAllAnalytics = async () => {
+          if (!isSuperAdmin) return;
+          if (!window.confirm('Delete ALL saved daily and movie analytics permanently?')) return;
+          await remove(ref(rtdb, 'analytics'));
+          setStatusMsg('All analytics history cleared.');
+        };
+
+        return (
+          <div className="space-y-6">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="rounded-2xl bg-[#131722] border border-white/10 p-4">
+                <div className="text-xs text-slate-400">Today&apos;s Unique Users</div>
+                <div className="text-2xl font-extrabold text-white mt-1">{todayUnique}</div>
+                <div className="text-[11px] text-emerald-400 mt-0.5">{todayKey}</div>
+              </div>
+              <div className="rounded-2xl bg-[#131722] border border-white/10 p-4">
+                <div className="text-xs text-slate-400">Today&apos;s Page Views</div>
+                <div className="text-2xl font-extrabold text-white mt-1">{todayViews}</div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  All-time: {totalViews}
+                </div>
+              </div>
+              <div className="rounded-2xl bg-[#131722] border border-white/10 p-4">
+                <div className="text-xs text-slate-400">Today&apos;s Downloads</div>
+                <div className="text-2xl font-extrabold text-amber-400 mt-1">{todayDownloads}</div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  All-time: {totalDownloads}
+                </div>
+              </div>
+              <div className="rounded-2xl bg-[#131722] border border-white/10 p-4">
+                <div className="text-xs text-slate-400">Total Daily Visitors (Sum)</div>
+                <div className="text-2xl font-extrabold text-cyan-400 mt-1">
+                  {totalVisitorSessions}
+                </div>
+                <div className="text-[11px] text-slate-400 mt-0.5">
+                  Saved days: {allDates.length}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid lg:grid-cols-[1.2fr_0.8fr] gap-6 items-start">
+              <div className="rounded-2xl bg-[#131722] border border-white/10 p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="font-['Outfit',sans-serif] text-lg font-bold text-white">
+                    Daily &amp; Past Traffic History
+                  </h2>
+                  {isSuperAdmin && allDates.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={clearAllAnalytics}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-red-500/15 hover:bg-red-500/25 text-red-300 text-xs font-semibold cursor-pointer"
+                    >
+                      <Trash2 size={13} /> Clear All History
+                    </button>
+                  )}
+                </div>
+
+                {allDates.length === 0 ? (
+                  <p className="text-sm text-slate-400">
+                    No traffic recorded yet. Visit the Home or Movie pages to start recording daily stats.
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-white/10 text-slate-400">
+                          <th className="py-2 pr-3">Date</th>
+                          <th className="py-2 px-3">Unique Users</th>
+                          <th className="py-2 px-3">Page Views</th>
+                          <th className="py-2 px-3">Movie Views</th>
+                          <th className="py-2 px-3">Downloads</th>
+                          {isSuperAdmin && <th className="py-2 pl-3 text-right">Action</th>}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/5">
+                        {allDates.map((dateKey) => {
+                          const row = dailyStats[dateKey] || {};
+                          const uniq = Object.keys(visitorsByDay[dateKey] || {}).length;
+                          return (
+                            <tr key={dateKey} className="text-slate-200">
+                              <td className="py-2.5 pr-3 font-semibold">
+                                {dateKey} {dateKey === todayKey && <span className="text-emerald-400">(Today)</span>}
+                              </td>
+                              <td className="py-2.5 px-3">{uniq}</td>
+                              <td className="py-2.5 px-3">{row.pageViews || 0}</td>
+                              <td className="py-2.5 px-3">{row.movieViews || 0}</td>
+                              <td className="py-2.5 px-3 text-amber-300">{row.downloads || 0}</td>
+                              {isSuperAdmin && (
+                                <td className="py-2.5 pl-3 text-right">
+                                  <button
+                                    type="button"
+                                    onClick={() => deleteDayRecord(dateKey)}
+                                    className="p-1.5 rounded-lg bg-white/5 hover:bg-red-500/20 text-red-400 cursor-pointer"
+                                    title={`Delete ${dateKey}`}
+                                  >
+                                    <Trash2 size={13} />
+                                  </button>
+                                </td>
+                              )}
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-2xl bg-[#131722] border border-white/10 p-5 space-y-4">
+                <h2 className="font-['Outfit',sans-serif] text-lg font-bold text-white">
+                  Top Movies (Views &amp; Downloads)
+                </h2>
+                {topMovies.length === 0 ? (
+                  <p className="text-sm text-slate-400">No movie views recorded yet.</p>
+                ) : (
+                  <div className="space-y-2.5 max-h-[60vh] overflow-y-auto pr-1">
+                    {topMovies.map((m) => (
+                      <div
+                        key={m.id}
+                        className="rounded-xl bg-[#0b0d13] border border-white/10 p-3 flex items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-white truncate">
+                            {m.title}
+                          </div>
+                          <div className="text-xs text-slate-400 flex items-center gap-3 mt-0.5">
+                            <span className="inline-flex items-center gap-1">
+                              <Eye size={12} /> {m.views || 0} views
+                            </span>
+                            <span className="inline-flex items-center gap-1 text-emerald-400">
+                              <Download size={12} /> {m.downloads || 0} downloads
+                            </span>
+                          </div>
+                        </div>
+                        {isSuperAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => remove(ref(rtdb, `analytics/movies/${m.id}`))}
+                            className="p-1.5 rounded-lg bg-white/5 hover:bg-red-500/20 text-red-400 cursor-pointer shrink-0"
+                            title="Delete movie stats"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {tab === 'admins' && isSuperAdmin && (
+        <div className="grid lg:grid-cols-2 gap-6 items-start">
+          <form
+            onSubmit={handleGrantAdmin}
+            className="rounded-2xl bg-[#131722] border border-white/10 p-5 sm:p-6 space-y-4"
+          >
+            <h2 className="font-['Outfit',sans-serif] text-xl font-bold text-white flex items-center gap-2">
+              <UserPlus size={19} className="text-amber-400" />
+              Grant Super Admin / Sub-Admin Access
+            </h2>
+
+            {usersList.length > 0 && (
+              <div className="space-y-1">
+                <label className="text-xs text-slate-400">
+                  Quick-fill from registered users:
+                </label>
+                <select
+                  onChange={(e) => {
+                    const selected = usersList.find((u) => u.uid === e.target.value);
+                    if (selected) {
+                      setNewAdminUid(selected.uid);
+                      setNewAdminEmail(selected.email || '');
+                      setNewAdminName(selected.displayName || '');
+                    }
+                  }}
+                  defaultValue=""
+                  className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-xs text-white"
+                >
+                  <option value="">-- Select a registered user --</option>
+                  {usersList.map((u) => (
+                    <option key={u.uid} value={u.uid}>
+                      {u.displayName || u.email} ({u.email})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <input
+              type="text"
+              required
+              placeholder="User Firebase UID *"
+              value={newAdminUid}
+              onChange={(e) => setNewAdminUid(e.target.value)}
+              className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3.5 py-2.5 text-sm text-white"
+            />
+            <input
+              type="email"
+              placeholder="Email"
+              value={newAdminEmail}
+              onChange={(e) => setNewAdminEmail(e.target.value)}
+              className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3.5 py-2.5 text-sm text-white"
+            />
+            <div className="grid sm:grid-cols-2 gap-3">
+              <input
+                type="text"
+                placeholder="Display Name"
+                value={newAdminName}
+                onChange={(e) => setNewAdminName(e.target.value)}
+                className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3.5 py-2.5 text-sm text-white"
+              />
+              <input
+                type="text"
+                placeholder="Phone / WhatsApp (optional)"
+                value={newAdminPhone}
+                onChange={(e) => setNewAdminPhone(e.target.value)}
+                className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3.5 py-2.5 text-sm text-white"
+              />
+            </div>
+            <input
+              type="text"
+              placeholder="Admin Notes / Department (e.g. Bollywood Uploader)"
+              value={newAdminNotes}
+              onChange={(e) => setNewAdminNotes(e.target.value)}
+              className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3.5 py-2.5 text-sm text-white"
+            />
+            <select
+              value={newAdminRole}
+              onChange={(e) => setNewAdminRole(e.target.value)}
+              className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3.5 py-2.5 text-sm text-white"
+            >
+              <option value="sub_admin">Sub-Admin (Custom Permissions)</option>
+              <option value="super_admin">Super Admin (Full Control + Manage Admins)</option>
+            </select>
+
+            {newAdminRole === 'sub_admin' && (
+              <div className="space-y-3">
+                <div className="rounded-xl bg-[#0b0d13] border border-white/10 p-3.5 space-y-2">
+                  <div className="text-xs font-semibold text-slate-300">Sub-Admin Permissions:</div>
+                  <div className="grid grid-cols-2 gap-2 text-xs text-slate-300">
+                    {[
+                      ['canAddMovies', 'Add Movies'],
+                      ['canEditMovies', 'Edit Movies'],
+                      ['canDeleteMovies', 'Delete Movies'],
+                      ['canViewAnalytics', 'View Analytics'],
+                    ].map(([key, label]) => (
+                      <label key={key} className="inline-flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={newAdminPerms[key]}
+                          onChange={(e) =>
+                            setNewAdminPerms({ ...newAdminPerms, [key]: e.target.checked })
+                          }
+                        />
+                        {label}
+                      </label>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="rounded-xl bg-[#0b0d13] border border-white/10 p-3.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-300">
+                      Category Access:
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setNewAdminCategoryAccess('all')}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer border ${
+                          newAdminCategoryAccess === 'all'
+                            ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                            : 'bg-[#131722] border-white/10 text-slate-400'
+                        }`}
+                      >
+                        All Categories
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setNewAdminCategoryAccess('specific')}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer border ${
+                          newAdminCategoryAccess === 'specific'
+                            ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-300'
+                            : 'bg-[#131722] border-white/10 text-slate-400'
+                        }`}
+                      >
+                        Category-wise
+                      </button>
+                    </div>
+                  </div>
+                  {newAdminCategoryAccess === 'specific' && (
+                    <div className="grid grid-cols-2 gap-2 text-xs text-slate-300 pt-1">
+                      {categories.map((cat) => (
+                        <label
+                          key={cat}
+                          className="inline-flex items-center gap-2 cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={Boolean(newAdminAllowedCategories[cat])}
+                            onChange={(e) =>
+                              setNewAdminAllowedCategories({
+                                ...newAdminAllowedCategories,
+                                [cat]: e.target.checked,
+                              })
+                            }
+                          />
+                          {cat}
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+            <button
+              type="submit"
+              className="w-full py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-semibold text-sm cursor-pointer"
+            >
+              Grant Admin Access
+            </button>
+          </form>
+
+          <div className="space-y-6">
+            <div className="rounded-2xl bg-[#131722] border border-white/10 p-5 sm:p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-['Outfit',sans-serif] text-xl font-bold text-white flex items-center gap-2">
+                  <Shield size={19} className="text-cyan-400" />
+                  Admin Team ({filteredAdmins.length})
+                </h2>
+                <div className="relative w-full sm:w-56">
+                  <Search
+                    size={13}
+                    className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
+                  />
+                  <input
+                    type="text"
+                    value={adminSearch}
+                    onChange={(e) => setAdminSearch(e.target.value)}
+                    placeholder="Search admins..."
+                    className="w-full rounded-xl bg-[#0b0d13] border border-white/10 pl-8 pr-3 py-1.5 text-xs text-white outline-none focus:border-red-500"
+                  />
+                </div>
+              </div>
+              <div className="space-y-3">
+                {filteredAdmins.map((adm) => {
+                  const isSelf = adm.uid === user.uid;
+                  const perms = adm.permissions || {
+                    canAddMovies: true,
+                    canEditMovies: true,
+                    canDeleteMovies: false,
+                    canViewAnalytics: true,
+                  };
+                  const admCatMode = adm.categoryAccess === 'specific' ? 'specific' : 'all';
+                  const admCatsMap = adm.allowedCategories || {};
+                  return (
+                    <div
+                      key={adm.uid}
+                      className="rounded-xl bg-[#0b0d13] border border-white/10 p-4 space-y-3"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-sm font-bold text-white">
+                              {adm.displayName || adm.email} {isSelf && '(You)'}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                                adm.role === 'super_admin'
+                                  ? 'bg-amber-500/20 text-amber-300'
+                                  : 'bg-cyan-500/20 text-cyan-300'
+                              }`}
+                            >
+                              {adm.role}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                adm.active
+                                  ? 'bg-emerald-500/20 text-emerald-300'
+                                  : 'bg-red-500/20 text-red-300'
+                              }`}
+                            >
+                              {adm.active ? 'Active' : 'Paused'}
+                            </span>
+                          </div>
+                          <div className="text-xs text-slate-400">{adm.email}</div>
+                          {adm.phone && (
+                            <div className="text-xs text-slate-400">Phone: {adm.phone}</div>
+                          )}
+                          {adm.notes && (
+                            <div className="text-xs text-slate-300">Note: {adm.notes}</div>
+                          )}
+                          <div className="text-[11px] text-slate-500 pt-1 space-y-0.5">
+                            <div>UID: {adm.uid}</div>
+                            <div>
+                              Added: {adm.createdAt ? new Date(adm.createdAt).toLocaleString() : '—'}
+                              {adm.addedByEmail ? ` by ${adm.addedByEmail}` : ''}
+                            </div>
+                            <div>
+                              Last Login:{' '}
+                              {adm.lastLoginAt ? new Date(adm.lastLoginAt).toLocaleString() : '—'}
+                              {adm.lastActionAt
+                                ? ` • Last Action: ${new Date(adm.lastActionAt).toLocaleString()}`
+                                : ''}
+                            </div>
+                          </div>
+                        </div>
+
+                        {!isSelf && (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleChangeAdminRole(adm)}
+                              className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-xs text-white cursor-pointer"
+                            >
+                              Switch Role
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleAdminActive(adm)}
+                              className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-xs text-amber-300 cursor-pointer"
+                            >
+                              {adm.active ? 'Pause' : 'Activate'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveAdmin(adm)}
+                              className="p-1.5 rounded-lg bg-red-500/15 hover:bg-red-500/25 text-red-400 cursor-pointer"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {!isSelf && adm.role === 'sub_admin' && (
+                        <div className="pt-2 border-t border-white/10 space-y-2.5">
+                          <div className="flex flex-wrap gap-2">
+                            {[
+                              ['canAddMovies', 'Add'],
+                              ['canEditMovies', 'Edit'],
+                              ['canDeleteMovies', 'Delete'],
+                              ['canViewAnalytics', 'Analytics'],
+                            ].map(([key, label]) => (
+                              <button
+                                key={key}
+                                type="button"
+                                onClick={() => handleToggleSubAdminPerm(adm, key)}
+                                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer border ${
+                                  perms[key]
+                                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                    : 'bg-white/5 border-white/10 text-slate-400'
+                                }`}
+                              >
+                                {label}: {perms[key] ? 'ON' : 'OFF'}
+                              </button>
+                            ))}
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-[11px] text-slate-400">
+                                Category Access:
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleToggleAdminCategoryMode(adm)}
+                                className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold cursor-pointer border ${
+                                  admCatMode === 'all'
+                                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                    : 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                                }`}
+                              >
+                                {admCatMode === 'all'
+                                  ? 'All Categories (Click for Category-wise)'
+                                  : 'Category-wise (Click for All)'}
+                              </button>
+                            </div>
+                            {admCatMode === 'specific' && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {categories.map((cat) => {
+                                  const hasCat = Boolean(admCatsMap[cat]);
+                                  return (
+                                    <button
+                                      key={cat}
+                                      type="button"
+                                      onClick={() => handleToggleAdminCategoryItem(adm, cat)}
+                                      className={`px-2 py-0.5 rounded-md text-[11px] font-medium cursor-pointer border ${
+                                        hasCat
+                                          ? 'bg-cyan-500/20 border-cyan-500/40 text-cyan-200'
+                                          : 'bg-white/5 border-white/10 text-slate-400'
+                                      }`}
+                                    >
+                                      {hasCat ? '✓ ' : ''}
+                                      {cat}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-[#131722] border border-white/10 p-5 sm:p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-['Outfit',sans-serif] text-lg font-bold text-white flex items-center gap-2">
+                  <Activity size={18} className="text-emerald-400" />
+                  Live Admin Activity Log ({filteredLogs.length})
+                </h2>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={logSearch}
+                    onChange={(e) => setLogSearch(e.target.value)}
+                    placeholder="Filter logs..."
+                    className="rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-1.5 text-xs text-white outline-none focus:border-red-500"
+                  />
+                  {adminLogs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleClearAdminLogs}
+                      className="px-2.5 py-1.5 rounded-lg bg-red-500/15 hover:bg-red-500/25 text-red-300 text-xs font-semibold cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+              {filteredLogs.length === 0 ? (
+                <p className="text-xs text-slate-400">No admin actions match this filter.</p>
+              ) : (
+                <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                  {filteredLogs.map((log) => (
+                    <div
+                      key={log.id}
+                      className="rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-xs flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-bold text-white">{log.action}</span>:{' '}
+                        <span className="text-amber-300">{log.target}</span>
+                        <div className="text-[11px] text-slate-400">
+                          {log.actorEmail} ({log.actorRole})
+                        </div>
+                      </div>
+                      <span className="text-[11px] text-slate-500 shrink-0">
+                        {log.timestamp ? new Date(log.timestamp).toLocaleString() : ''}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
