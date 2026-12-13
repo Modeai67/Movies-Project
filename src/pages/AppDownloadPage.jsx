@@ -9,6 +9,7 @@ import {
   Smartphone,
   Sparkles,
 } from 'lucide-react';
+import ApkDownloadButton from '../components/ApkDownloadButton';
 import { trackApkDownload } from '../services/analyticsTracker';
 import { useLatestAppApk } from '../services/appApkService';
 
@@ -86,17 +87,11 @@ export default function AppDownloadPage() {
 
             {/* Download Buttons */}
             <div className="flex flex-wrap items-center gap-3">
-              <a
-                href={apk.apkUrl}
-                download
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={() => trackApkDownload(apk.versionName)}
+              <ApkDownloadButton
+                apk={apk}
+                iconSize={18}
                 className="inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-sm sm:text-base shadow-lg shadow-emerald-600/30 transition"
-              >
-                <Download size={18} />
-                Download Latest APK (v{apk.versionName})
-              </a>
+              />
 
               {apk.backupUrl && (
                 <a
@@ -175,16 +170,12 @@ export default function AppDownloadPage() {
                         </span>
                       )}
                     </div>
-                    <a
-                      href={oldVer.apkUrl}
-                      download
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={() => trackApkDownload(oldVer.versionName)}
+                    <ApkDownloadButton
+                      apk={oldVer}
+                      label={`Download v${oldVer.versionName}`}
+                      iconSize={12}
                       className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-slate-200 font-semibold"
-                    >
-                      <Download size={12} /> Download v{oldVer.versionName}
-                    </a>
+                    />
                   </div>
                 ))}
               </div>
@@ -195,3 +186,4 @@ export default function AppDownloadPage() {
     </div>
   );
 }
+

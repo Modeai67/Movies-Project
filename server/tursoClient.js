@@ -113,6 +113,24 @@ export async function ensureTursoServerSchema(env = process.env, forceCheck = fa
           updated_at INTEGER
         )`,
       },
+      {
+        sql: `CREATE TABLE IF NOT EXISTS apk_files (
+          id TEXT PRIMARY KEY,
+          file_name TEXT NOT NULL,
+          total_bytes INTEGER DEFAULT 0,
+          chunk_count INTEGER DEFAULT 0,
+          version_name TEXT,
+          created_at INTEGER
+        )`,
+      },
+      {
+        sql: `CREATE TABLE IF NOT EXISTS apk_chunks (
+          apk_id TEXT NOT NULL,
+          chunk_index INTEGER NOT NULL,
+          data_b64 TEXT NOT NULL,
+          PRIMARY KEY (apk_id, chunk_index)
+        )`,
+      },
     ],
     env
   );

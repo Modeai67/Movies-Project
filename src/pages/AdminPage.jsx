@@ -40,15 +40,20 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import ApkDownloadButton from '../components/ApkDownloadButton';
 import { loadCatalogMovies, mergeWithCatalog } from '../data/catalogMovies';
 import { DEFAULT_CATEGORIES, mergeCategories } from '../data/categories';
 import { rtdb } from '../firebase';
 import { getTodayKey } from '../services/analyticsTracker';
 import {
   deleteAppApkWithFailover,
+  extractApkMetaFromFilename,
+  formatApkFileSize,
   sanitizeApkUrl,
   saveAppApkWithFailover,
+  uploadApkFileSmart,
   useLatestAppApk,
+  validateApkFile,
 } from '../services/appApkService';
 import {
   isRtdbHealthyNow,
@@ -236,6 +241,11 @@ export default function AdminPage() {
   const [apkForm, setApkForm] = useState(null);
   const [apkTesting, setApkTesting] = useState(false);
   const [apkTestMsg, setApkTestMsg] = useState('');
+  const [selectedApkFile, setSelectedApkFile] = useState(null);
+  const [apkUploadMode, setApkUploadMode] = useState('auto');
+  const [apkUploadProgress, setApkUploadProgress] = useState(0);
+  const [apkUploadLabel, setApkUploadLabel] = useState('');
+  const apkFileInputRef = useRef(null);
 
   const defaultApkForm = useMemo(
     () => ({
@@ -248,6 +258,11 @@ export default function AdminPage() {
       fileSize: liveApkConfig?.fileSize || '',
       minAndroid: liveApkConfig?.minAndroid || 'Android 7.0+',
       whatsNew: liveApkConfig?.whatsNew || '',
+      storageProvider: liveApkConfig?.storageProvider || '',
+      fileName: liveApkConfig?.fileName || '',
+      tursoApkId: liveApkConfig?.tursoApkId || '',
+      tursoChunkCount: Number(liveApkConfig?.tursoChunkCount || 0),
+      chunkedTurso: Boolean(liveApkConfig?.chunkedTurso),
     }),
     [liveApkConfig]
   );
@@ -2069,6 +2084,88 @@ export default function AdminPage() {
     }
   };
 
+  const handleSelectApkFile = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setErrorMsg('');
+    setApkTestMsg('');
+    try {
+      await validateApkFile(file);
+      const { versionHint, appNameHint } = extractApkMetaFromFilename(file.name);
+      const formattedSize = formatApkFileSize(file.size);
+      setSelectedApkFile(file);
+      setApkUploadProgress(0);
+      setApkUploadLabel('');
+      setApkForm((prev) => {
+        const base = prev || defaultApkForm;
+        return {
+          ...base,
+          appName:
+            base.appName && base.appName !== 'FilmyHub App'
+              ? base.appName
+              : appNameHint || base.appName || 'FilmyHub App',
+          versionName:
+            versionHint && (!base.versionName || base.versionName === liveApkConfig?.versionName)
+              ? versionHint
+              : base.versionName,
+          fileSize: formattedSize || base.fileSize,
+          fileName: file.name,
+          storageProvider: '',
+          tursoApkId: '',
+          tursoChunkCount: 0,
+          chunkedTurso: false,
+        };
+      });
+      setStatusMsg(`Selected "${file.name}" (${formattedSize}). Click Upload or Update/Publish APK!`);
+    } catch (err) {
+      setSelectedApkFile(null);
+      setErrorMsg(err.message || 'Invalid APK file.');
+    }
+  };
+
+  const handleUploadSelectedApkOnly = async () => {
+    if (!selectedApkFile) return;
+    setSaving(true);
+    setErrorMsg('');
+    setApkUploadProgress(1);
+    setApkUploadLabel('Starting APK upload...');
+    try {
+      const uploaded = await uploadApkFileSmart(selectedApkFile, {
+        versionName: currentApkForm.versionName || '1.0.0',
+        mode: apkUploadMode,
+        onProgress: (pct, msg) => {
+          setApkUploadProgress(pct);
+          if (msg) setApkUploadLabel(msg);
+        },
+      });
+      setApkForm((prev) => ({
+        ...(prev || defaultApkForm),
+        apkUrl: uploaded.url,
+        fileName: uploaded.fileName || selectedApkFile.name,
+        fileSize: formatApkFileSize(selectedApkFile.size) || (prev || defaultApkForm).fileSize,
+        storageProvider: uploaded.storageProvider,
+        tursoApkId: uploaded.tursoApkId || '',
+        tursoChunkCount: Number(uploaded.tursoChunkCount || 0),
+        chunkedTurso: Boolean(uploaded.chunkedTurso),
+      }));
+      setSelectedApkFile(null);
+      setApkUploadProgress(100);
+      setApkUploadLabel(
+        `Uploaded via ${
+          uploaded.storageProvider === 'firebase_storage' ? 'Firebase Storage' : 'Turso Cloud'
+        }!`
+      );
+      setStatusMsg('APK uploaded and download URL filled — click Publish/Update Latest APK to go live!');
+    } catch (err) {
+      setErrorMsg(err.message || 'APK upload failed.');
+      setApkUploadProgress(0);
+      setApkUploadLabel('');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleBumpApkVersion = () => {
     const nextCode = (Number(liveApkConfig?.versionCode) || 1) + 1;
     setApkForm({
@@ -2078,9 +2175,17 @@ export default function AdminPage() {
       apkUrl: '',
       backupUrl: '',
       whatsNew: '',
+      storageProvider: '',
+      fileName: '',
+      tursoApkId: '',
+      tursoChunkCount: 0,
+      chunkedTurso: false,
     });
+    setSelectedApkFile(null);
+    setApkUploadProgress(0);
+    setApkUploadLabel('');
     setApkTestMsg('');
-    setStatusMsg(`Ready for new APK update (Build #${nextCode}) — enter new version & APK URL.`);
+    setStatusMsg(`Ready for new APK update (Build #${nextCode}) — upload .apk or enter URL.`);
   };
 
   const handleSaveAppApk = async (e) => {
@@ -2089,15 +2194,50 @@ export default function AdminPage() {
     setErrorMsg('');
     setStatusMsg('');
 
-    const cleanApkUrl = sanitizeApkUrl(currentApkForm.apkUrl);
     const cleanVersion = sanitizeText(currentApkForm.versionName, 40);
-    if (!cleanApkUrl || !cleanVersion) {
-      setErrorMsg('Please enter a valid APK Download URL and Version (e.g. 1.0.0).');
+    if (!cleanVersion) {
+      setErrorMsg('Please enter Version Name (e.g. 1.0.0).');
       return;
     }
 
     setSaving(true);
     try {
+      let cleanApkUrl = sanitizeApkUrl(currentApkForm.apkUrl);
+      let storageMeta = {
+        storageProvider: currentApkForm.storageProvider || '',
+        fileName: currentApkForm.fileName || '',
+        tursoApkId: currentApkForm.tursoApkId || '',
+        tursoChunkCount: Number(currentApkForm.tursoChunkCount || 0),
+        chunkedTurso: Boolean(currentApkForm.chunkedTurso),
+      };
+
+      if (selectedApkFile) {
+        setApkUploadProgress(1);
+        setApkUploadLabel('Uploading APK file...');
+        const uploaded = await uploadApkFileSmart(selectedApkFile, {
+          versionName: cleanVersion,
+          mode: apkUploadMode,
+          onProgress: (pct, msg) => {
+            setApkUploadProgress(pct);
+            if (msg) setApkUploadLabel(msg);
+          },
+        });
+        cleanApkUrl = sanitizeApkUrl(uploaded.url);
+        storageMeta = {
+          storageProvider: uploaded.storageProvider,
+          fileName: uploaded.fileName || selectedApkFile.name,
+          tursoApkId: uploaded.tursoApkId || '',
+          tursoChunkCount: Number(uploaded.tursoChunkCount || 0),
+          chunkedTurso: Boolean(uploaded.chunkedTurso),
+        };
+      }
+
+      if (!cleanApkUrl) {
+        setErrorMsg('Please upload an .apk file or enter a valid APK Download URL.');
+        setSaving(false);
+        return;
+      }
+
       const prevHistory = Array.isArray(liveApkConfig?.history) ? liveApkConfig.history : [];
       let nextHistory = prevHistory;
       if (
@@ -2113,6 +2253,11 @@ export default function AdminPage() {
           minAndroid: liveApkConfig.minAndroid || 'Android 7.0+',
           whatsNew: liveApkConfig.whatsNew || '',
           updatedAt: liveApkConfig.updatedAt || Date.now(),
+          storageProvider: liveApkConfig.storageProvider || '',
+          fileName: liveApkConfig.fileName || '',
+          tursoApkId: liveApkConfig.tursoApkId || '',
+          tursoChunkCount: Number(liveApkConfig.tursoChunkCount || 0),
+          chunkedTurso: Boolean(liveApkConfig.chunkedTurso),
         };
         nextHistory = [
           snapshot,
@@ -2129,11 +2274,15 @@ export default function AdminPage() {
         versionCode: Math.max(1, Number(currentApkForm.versionCode) || 1),
         apkUrl: cleanApkUrl,
         backupUrl: sanitizeApkUrl(currentApkForm.backupUrl),
-        fileSize: sanitizeText(currentApkForm.fileSize, 40),
+        fileSize: sanitizeText(
+          currentApkForm.fileSize || (selectedApkFile ? formatApkFileSize(selectedApkFile.size) : ''),
+          40
+        ),
         minAndroid: sanitizeText(currentApkForm.minAndroid || 'Android 7.0+', 40) || 'Android 7.0+',
         whatsNew: sanitizeText(currentApkForm.whatsNew, 1500),
         updatedAt: Date.now(),
         updatedBy: user.uid,
+        ...storageMeta,
         history: nextHistory,
       };
 
@@ -2144,6 +2293,9 @@ export default function AdminPage() {
         `v${payload.versionName} (#${payload.versionCode})`
       );
       setApkForm(null);
+      setSelectedApkFile(null);
+      setApkUploadProgress(0);
+      setApkUploadLabel('');
       setApkTestMsg('');
       setStatusMsg(
         `${isUpdate ? 'Updated' : 'Published'} ${payload.appName} v${payload.versionName} (${
@@ -2152,6 +2304,8 @@ export default function AdminPage() {
       );
     } catch (err) {
       setErrorMsg(err.message || 'Failed to save APK release.');
+      setApkUploadProgress(0);
+      setApkUploadLabel('');
     } finally {
       setSaving(false);
     }
@@ -2177,6 +2331,11 @@ export default function AdminPage() {
             minAndroid: liveApkConfig.minAndroid || 'Android 7.0+',
             whatsNew: liveApkConfig.whatsNew || '',
             updatedAt: liveApkConfig.updatedAt || Date.now(),
+            storageProvider: liveApkConfig.storageProvider || '',
+            fileName: liveApkConfig.fileName || '',
+            tursoApkId: liveApkConfig.tursoApkId || '',
+            tursoChunkCount: Number(liveApkConfig.tursoChunkCount || 0),
+            chunkedTurso: Boolean(liveApkConfig.chunkedTurso),
           }
         : null;
       const filtered = prevHistory.filter(
@@ -2199,6 +2358,11 @@ export default function AdminPage() {
         fileSize: item.fileSize || '',
         minAndroid: item.minAndroid || 'Android 7.0+',
         whatsNew: item.whatsNew || '',
+        storageProvider: item.storageProvider || '',
+        fileName: item.fileName || '',
+        tursoApkId: item.tursoApkId || '',
+        tursoChunkCount: Number(item.tursoChunkCount || 0),
+        chunkedTurso: Boolean(item.chunkedTurso),
         updatedAt: Date.now(),
         updatedBy: user.uid,
         history: nextHistory,
@@ -3854,9 +4018,100 @@ export default function AdminPage() {
               </div>
             </div>
 
+            {/* Upload Local .apk File Directly */}
+            <div className="rounded-xl bg-[#0b0d13] border border-dashed border-emerald-500/40 p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
+                  <Upload size={14} /> Upload APK File (.apk)
+                </span>
+                <select
+                  value={apkUploadMode}
+                  onChange={(e) => setApkUploadMode(e.target.value)}
+                  aria-label="APK upload destination"
+                  className="rounded-lg bg-[#131722] border border-white/10 px-2 py-1 text-[11px] text-slate-200"
+                >
+                  <option value="auto">Auto (Firebase → Turso Free)</option>
+                  <option value="turso">Turso Free Cloud (≤ 50 MB)</option>
+                  <option value="firebase">Firebase Storage (≤ 250 MB)</option>
+                </select>
+              </div>
+
+              <input
+                ref={apkFileInputRef}
+                type="file"
+                accept=".apk,application/vnd.android.package-archive"
+                onChange={handleSelectApkFile}
+                className="hidden"
+              />
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => apkFileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  <Upload size={13} />
+                  {selectedApkFile ? 'Change .apk File' : 'Choose .apk File'}
+                </button>
+
+                {selectedApkFile && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={handleUploadSelectedApkOnly}
+                      className="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      Upload Only
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => {
+                        setSelectedApkFile(null);
+                        setApkUploadProgress(0);
+                        setApkUploadLabel('');
+                      }}
+                      aria-label="Clear selected APK file"
+                      className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-slate-300 cursor-pointer"
+                    >
+                      <X size={13} />
+                    </button>
+                  </>
+                )}
+              </div>
+
+              {selectedApkFile && (
+                <div className="text-[11px] text-slate-300 flex items-center justify-between gap-2 bg-black/40 rounded-lg px-2.5 py-1.5">
+                  <span className="truncate font-semibold">{selectedApkFile.name}</span>
+                  <span className="text-emerald-300 shrink-0">
+                    {formatApkFileSize(selectedApkFile.size)}
+                  </span>
+                </div>
+              )}
+
+              {(apkUploadProgress > 0 || apkUploadLabel) && (
+                <div className="space-y-1">
+                  <div className="w-full h-2 rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className="h-full bg-emerald-500 transition-all duration-300"
+                      style={{ width: `${apkUploadProgress}%` }}
+                    />
+                  </div>
+                  <div className="text-[11px] text-emerald-300 flex items-center justify-between">
+                    <span>{apkUploadLabel || 'Uploading...'}</span>
+                    <span>{apkUploadProgress}%</span>
+                  </div>
+                </div>
+              )}
+            </div>
+
             <div className="space-y-1">
               <div className="flex items-center justify-between gap-2">
-                <label className="text-xs text-slate-300 font-medium">Latest APK Download URL *</label>
+                <label className="text-xs text-slate-300 font-medium">
+                  APK Download URL {selectedApkFile ? '(Auto-filled on Upload)' : '*'}
+                </label>
                 <button
                   type="button"
                   disabled={apkTesting || !currentApkForm.apkUrl}
@@ -3868,10 +4123,14 @@ export default function AdminPage() {
               </div>
               <input
                 type="text"
-                required
+                required={!selectedApkFile}
                 value={currentApkForm.apkUrl}
-                onChange={(e) => updateApkField('apkUrl', e.target.value)}
-                placeholder="https://github.com/.../releases/download/v1.0/FilmyHub.apk"
+                onChange={(e) => {
+                  updateApkField('apkUrl', e.target.value);
+                  updateApkField('chunkedTurso', false);
+                  updateApkField('tursoApkId', '');
+                }}
+                placeholder="Upload .apk above OR paste direct link (https://...)"
                 className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-sm text-white outline-none focus:border-red-500"
               />
               {apkTestMsg && (
@@ -3950,16 +4209,25 @@ export default function AdminPage() {
                 className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-sm cursor-pointer"
               >
                 {saving
-                  ? 'Saving APK...'
+                  ? selectedApkFile
+                    ? `Uploading & Saving (${apkUploadProgress}%)...`
+                    : 'Saving APK...'
+                  : selectedApkFile
+                  ? liveApkConfig
+                    ? 'Upload & Update Latest APK'
+                    : 'Upload & Publish APK'
                   : liveApkConfig
                   ? 'Update Latest APK'
                   : 'Publish New APK'}
               </button>
-              {apkForm && (
+              {(apkForm || selectedApkFile) && (
                 <button
                   type="button"
                   onClick={() => {
                     setApkForm(null);
+                    setSelectedApkFile(null);
+                    setApkUploadProgress(0);
+                    setApkUploadLabel('');
                     setApkTestMsg('');
                   }}
                   className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-sm text-white cursor-pointer"
@@ -4023,14 +4291,13 @@ export default function AdminPage() {
                     </div>
 
                     <div className="flex items-center gap-2">
-                      <a
-                        href={liveApkConfig.apkUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
+                      <ApkDownloadButton
+                        apk={liveApkConfig}
+                        label="Download"
+                        iconSize={13}
+                        trackAnalytics={false}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold"
-                      >
-                        <Download size={13} /> Download
-                      </a>
+                      />
                       <button
                         type="button"
                         disabled={saving}

@@ -14,5 +14,8 @@ export default async function handler(req, res) {
       res.setHeader(k, v);
     }
   }
+  if (result.isBase64Encoded) {
+    return res.status(result.status).send(Buffer.from(result.rawBody || '', 'base64'));
+  }
   return res.status(result.status).json(result.data);
 }

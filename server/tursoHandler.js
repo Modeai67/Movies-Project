@@ -224,6 +224,107 @@ export async function handleTursoRequest({
       };
     }
 
+    if (action === 'fetchApkMeta') {
+      const requestedId = String(payload.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+      const stmt = requestedId
+        ? { sql: 'SELECT id, file_name, total_bytes, chunk_count, version_name, created_at FROM apk_files WHERE id = ? LIMIT 1', args: [requestedId] }
+        : { sql: 'SELECT id, file_name, total_bytes, chunk_count, version_name, created_at FROM apk_files ORDER BY created_at DESC LIMIT 1' };
+      const data = await executeTursoReadWithSchema([stmt], env);
+      const result = data?.results?.[0]?.response?.result;
+      let apkFile = null;
+      if (result?.rows?.length) {
+        const obj = parseTursoRowObject(result.cols, result.rows[0]);
+        apkFile = {
+          id: obj.id,
+          fileName: obj.file_name,
+          totalBytes: Number(obj.total_bytes || 0),
+          chunkCount: Number(obj.chunk_count || 0),
+          versionName: obj.version_name || '',
+          createdAt: Number(obj.created_at || 0),
+        };
+      }
+      return {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=30, s-maxage=120' },
+        data: { apkFile },
+      };
+    }
+
+    if (action === 'fetchApkChunk') {
+      const apkId = String(payload.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+      const chunkIndex = Number(payload.chunkIndex);
+      if (!apkId || !Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= 80) {
+        return { status: 400, headers: { 'Content-Type': 'application/json' }, data: { error: 'Invalid chunk request' } };
+      }
+      const data = await executeTursoReadWithSchema(
+        [{ sql: 'SELECT data_b64 FROM apk_chunks WHERE apk_id = ? AND chunk_index = ? LIMIT 1', args: [apkId, chunkIndex] }],
+        env
+      );
+      const result = data?.results?.[0]?.response?.result;
+      if (!result?.rows?.length) {
+        return { status: 404, headers: { 'Content-Type': 'application/json' }, data: { error: 'APK chunk not found' } };
+      }
+      const obj = parseTursoRowObject(result.cols, result.rows[0]);
+      return {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=3600, s-maxage=86400' },
+        data: { chunkIndex, dataB64: obj.data_b64 || '' },
+      };
+    }
+
+    if (action === 'downloadApk') {
+      const requestedId = String(payload.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+      const metaStmt = requestedId
+        ? { sql: 'SELECT id, file_name, total_bytes, chunk_count FROM apk_files WHERE id = ? LIMIT 1', args: [requestedId] }
+        : { sql: 'SELECT id, file_name, total_bytes, chunk_count FROM apk_files ORDER BY created_at DESC LIMIT 1' };
+      const metaData = await executeTursoReadWithSchema([metaStmt], env);
+      const metaRes = metaData?.results?.[0]?.response?.result;
+      if (!metaRes?.rows?.length) {
+        return { status: 404, headers: { 'Content-Type': 'application/json' }, data: { error: 'Uploaded APK file not found' } };
+      }
+      const meta = parseTursoRowObject(metaRes.cols, metaRes.rows[0]);
+      const totalBytes = Number(meta.total_bytes || 0);
+      if (totalBytes > Math.floor(4.3 * 1024 * 1024)) {
+        return {
+          status: 413,
+          headers: { 'Content-Type': 'application/json' },
+          data: {
+            error: 'APK exceeds single-response limit; use chunked download on /app page.',
+            chunkedRequired: true,
+            id: meta.id,
+            chunkCount: Number(meta.chunk_count || 0),
+          },
+        };
+      }
+      const chunkData = await executeTursoReadWithSchema(
+        [{ sql: 'SELECT data_b64 FROM apk_chunks WHERE apk_id = ? ORDER BY chunk_index ASC', args: [meta.id] }],
+        env
+      );
+      const chunkRes = chunkData?.results?.[0]?.response?.result;
+      const buffers = (chunkRes?.rows || []).map((r) => {
+        const rowObj = parseTursoRowObject(chunkRes.cols, r);
+        return Buffer.from(rowObj.data_b64 || '', 'base64');
+      });
+      if (buffers.length === 0) {
+        return { status: 404, headers: { 'Content-Type': 'application/json' }, data: { error: 'APK binary chunks missing' } };
+      }
+      const merged = Buffer.concat(buffers);
+      const safeFileName = String(meta.file_name || 'FilmyHub.apk')
+        .replace(/[^a-zA-Z0-9._-]/g, '_')
+        .slice(0, 120);
+      return {
+        status: 200,
+        isBase64Encoded: true,
+        rawBody: merged.toString('base64'),
+        headers: {
+          'Content-Type': 'application/vnd.android.package-archive',
+          'Content-Disposition': `attachment; filename="${safeFileName}"`,
+          'Cache-Control': 'public, max-age=60, s-maxage=300',
+        },
+        data: null,
+      };
+    }
+
     await ensureTursoServerSchema(env);
 
     if (method !== 'POST') {
@@ -316,6 +417,75 @@ export async function handleTursoRequest({
       }
       await tursoExecuteServer([{ sql: "DELETE FROM app_settings WHERE key = 'app_apk'" }], env);
       return { status: 200, headers: { 'Content-Type': 'application/json' }, data: { ok: true } };
+    }
+
+    if (action === 'uploadApkStart') {
+      if (!isSuper) {
+        return { status: 403, headers: { 'Content-Type': 'application/json' }, data: { error: 'Super Admin permission required' } };
+      }
+      const apkId = String(payload.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+      const fileName = String(payload.fileName || '').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
+      const totalBytes = Number(payload.totalBytes || 0);
+      const chunkCount = Number(payload.chunkCount || 0);
+      const versionName = String(payload.versionName || '').slice(0, 40);
+      if (
+        apkId.length < 4 ||
+        !/\.apk$/i.test(fileName) ||
+        totalBytes <= 0 ||
+        totalBytes > 50 * 1024 * 1024 ||
+        !Number.isInteger(chunkCount) ||
+        chunkCount < 1 ||
+        chunkCount > 80
+      ) {
+        return { status: 400, headers: { 'Content-Type': 'application/json' }, data: { error: 'Invalid APK upload metadata' } };
+      }
+
+      await tursoExecuteServer(
+        [
+          { sql: 'DELETE FROM apk_chunks WHERE apk_id = ?', args: [apkId] },
+          {
+            sql: 'INSERT OR REPLACE INTO apk_files (id, file_name, total_bytes, chunk_count, version_name, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+            args: [apkId, fileName, totalBytes, chunkCount, versionName, Date.now()],
+          },
+          {
+            sql: 'DELETE FROM apk_chunks WHERE apk_id NOT IN (SELECT id FROM apk_files ORDER BY created_at DESC LIMIT 3)',
+          },
+          {
+            sql: 'DELETE FROM apk_files WHERE id NOT IN (SELECT id FROM apk_files ORDER BY created_at DESC LIMIT 3)',
+          },
+        ],
+        env
+      );
+      return { status: 200, headers: { 'Content-Type': 'application/json' }, data: { ok: true, id: apkId } };
+    }
+
+    if (action === 'uploadApkChunk') {
+      if (!isSuper) {
+        return { status: 403, headers: { 'Content-Type': 'application/json' }, data: { error: 'Super Admin permission required' } };
+      }
+      const apkId = String(payload.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+      const chunkIndex = Number(payload.chunkIndex);
+      const dataB64 = typeof payload.dataB64 === 'string' ? payload.dataB64 : '';
+      if (
+        !apkId ||
+        !Number.isInteger(chunkIndex) ||
+        chunkIndex < 0 ||
+        chunkIndex >= 80 ||
+        !dataB64 ||
+        dataB64.length > 2.2 * 1024 * 1024
+      ) {
+        return { status: 400, headers: { 'Content-Type': 'application/json' }, data: { error: 'Invalid APK chunk payload' } };
+      }
+      await tursoExecuteServer(
+        [
+          {
+            sql: 'INSERT OR REPLACE INTO apk_chunks (apk_id, chunk_index, data_b64) VALUES (?, ?, ?)',
+            args: [apkId, chunkIndex, dataB64],
+          },
+        ],
+        env
+      );
+      return { status: 200, headers: { 'Content-Type': 'application/json' }, data: { ok: true, chunkIndex } };
     }
 
     if (action === 'deleteMovie') {

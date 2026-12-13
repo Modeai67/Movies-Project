@@ -53,7 +53,11 @@ export async function probeTursoAvailability() {
   return probePromise;
 }
 
-async function callTursoProxy(action, payload = {}, { requireAuth = false, method = 'POST' } = {}) {
+async function callTursoProxy(
+  action,
+  payload = {},
+  { requireAuth = false, method = 'POST', timeoutMs = 7000 } = {}
+) {
   if (!TURSO_PROXY_URL || tursoAvailable === false) return null;
 
   const headers = {};
@@ -80,7 +84,7 @@ async function callTursoProxy(action, payload = {}, { requireAuth = false, metho
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 7000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   fetchOpts.signal = controller.signal;
 
   try {
@@ -224,4 +228,151 @@ export async function deleteAppApkFromTurso() {
   if (!isTursoConfigured()) return false;
   const res = await callTursoProxy('deleteAppApk', {}, { requireAuth: true });
   return Boolean(res);
+}
+
+const TURSO_APK_CHUNK_BYTES = 750 * 1024;
+const TURSO_DIRECT_DOWNLOAD_MAX_BYTES = Math.floor(4.3 * 1024 * 1024);
+
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  const sliceLen = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += sliceLen) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + sliceLen));
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8Array(b64) {
+  const binary = atob(b64);
+  const len = binary.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export async function uploadApkToTurso(file, versionName = '', onProgress) {
+  const ready = await probeTursoAvailability();
+  if (!ready) {
+    throw new Error('Turso proxy (/api/turso) is not configured on server.');
+  }
+  if (file.size > 50 * 1024 * 1024) {
+    throw new Error('Turso fallback upload supports APKs up to 50 MB. Use Firebase Storage or an external link for larger files.');
+  }
+
+  const safeName =
+    String(file.name || 'FilmyHub.apk')
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(0, 120) || 'FilmyHub.apk';
+  const apkId = `apk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const chunkCount = Math.max(1, Math.ceil(file.size / TURSO_APK_CHUNK_BYTES));
+
+  onProgress?.(2, 'Initializing Turso APK upload...');
+  const startRes = await callTursoProxy(
+    'uploadApkStart',
+    {
+      id: apkId,
+      fileName: safeName,
+      totalBytes: file.size,
+      chunkCount,
+      versionName: String(versionName || '').slice(0, 40),
+    },
+    { requireAuth: true, timeoutMs: 15000 }
+  );
+  if (!startRes?.ok) {
+    throw new Error('Could not initialize APK upload in Turso.');
+  }
+
+  for (let idx = 0; idx < chunkCount; idx++) {
+    const start = idx * TURSO_APK_CHUNK_BYTES;
+    const end = Math.min(start + TURSO_APK_CHUNK_BYTES, file.size);
+    const buf = await file.slice(start, end).arrayBuffer();
+    const dataB64 = arrayBufferToBase64(buf);
+    const chunkRes = await callTursoProxy(
+      'uploadApkChunk',
+      { id: apkId, chunkIndex: idx, dataB64 },
+      { requireAuth: true, timeoutMs: 25000 }
+    );
+    if (!chunkRes?.ok) {
+      throw new Error(`Failed uploading APK chunk ${idx + 1}/${chunkCount} to Turso.`);
+    }
+    const pct = Math.min(99, Math.round(((idx + 1) / chunkCount) * 100));
+    onProgress?.(pct, `Uploading to Turso (${idx + 1}/${chunkCount})...`);
+  }
+
+  const chunkedTurso = file.size > TURSO_DIRECT_DOWNLOAD_MAX_BYTES;
+  const baseProxy = TURSO_PROXY_URL || '/api/turso';
+  const url = chunkedTurso
+    ? `${baseProxy}?action=fetchApkMeta&id=${encodeURIComponent(apkId)}`
+    : `${baseProxy}?action=downloadApk&id=${encodeURIComponent(apkId)}`;
+
+  return {
+    url,
+    storageProvider: 'turso',
+    fileName: safeName,
+    tursoApkId: apkId,
+    tursoChunkCount: chunkCount,
+    chunkedTurso,
+  };
+}
+
+export async function downloadChunkedApkFromTurso(
+  { apkId, chunkCount, fileName = 'FilmyHub.apk' },
+  onProgress
+) {
+  let targetId = apkId;
+  let totalChunks = Number(chunkCount || 0);
+  let targetName = fileName || 'FilmyHub.apk';
+
+  if (!targetId || !(totalChunks > 0)) {
+    const metaRes = await callTursoProxy(
+      'fetchApkMeta',
+      targetId ? { id: targetId } : {},
+      { method: 'GET', timeoutMs: 12000 }
+    );
+    const meta = metaRes?.apkFile;
+    if (!meta?.id || !(meta.chunkCount > 0)) {
+      throw new Error('Uploaded APK chunks could not be found.');
+    }
+    targetId = meta.id;
+    totalChunks = meta.chunkCount;
+    targetName = meta.fileName || targetName;
+  }
+
+  const buffers = new Array(totalChunks);
+  let completed = 0;
+  let cursor = 0;
+  const concurrency = Math.min(3, totalChunks);
+
+  const worker = async () => {
+    while (cursor < totalChunks) {
+      const idx = cursor++;
+      const res = await callTursoProxy(
+        'fetchApkChunk',
+        { id: targetId, chunkIndex: idx },
+        { method: 'GET', timeoutMs: 25000 }
+      );
+      if (!res?.dataB64) {
+        throw new Error(`Missing APK chunk ${idx + 1}/${totalChunks}.`);
+      }
+      buffers[idx] = base64ToUint8Array(res.dataB64);
+      completed++;
+      onProgress?.(Math.min(99, Math.round((completed / totalChunks) * 100)));
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+  const blob = new Blob(buffers, { type: 'application/vnd.android.package-archive' });
+  const blobUrl = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = blobUrl;
+  link.download = targetName;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
+  onProgress?.(100);
 }

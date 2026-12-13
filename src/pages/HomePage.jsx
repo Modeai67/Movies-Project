@@ -6,11 +6,11 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  Download,
   LayoutGrid,
   RefreshCw,
   Smartphone,
 } from 'lucide-react';
+import ApkDownloadButton from '../components/ApkDownloadButton';
 import FeaturedHeroCarousel from '../components/FeaturedHeroCarousel';
 import MovieCard from '../components/MovieCard';
 import { GridSkeleton, HeroSkeleton, RowSkeleton } from '../components/Skeletons';
@@ -18,7 +18,6 @@ import { useAuth } from '../context/AuthContext';
 import { mergeWithCatalog, useCatalogMovies } from '../data/catalogMovies';
 import { mergeCategories } from '../data/categories';
 import { rtdb } from '../firebase';
-import { trackApkDownload } from '../services/analyticsTracker';
 import { useLatestAppApk } from '../services/appApkService';
 import {
   buildCatalogIndex,
@@ -457,16 +456,12 @@ export default function HomePage() {
                 </div>
               </div>
               <div className="flex items-center gap-2">
-                <a
-                  href={latestApk.apkUrl}
-                  download
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={() => trackApkDownload(latestApk.versionName)}
+                <ApkDownloadButton
+                  apk={latestApk}
+                  label="Download Latest APK"
+                  iconSize={15}
                   className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-bold shadow-lg shadow-emerald-600/25 transition"
-                >
-                  <Download size={15} /> Download Latest APK
-                </a>
+                />
                 <Link
                   to="/app"
                   className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs sm:text-sm font-semibold text-slate-200 transition"

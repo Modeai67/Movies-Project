@@ -22,6 +22,15 @@ export async function handler(event) {
     env: process.env,
   });
 
+  if (res.isBase64Encoded) {
+    return {
+      statusCode: res.status,
+      headers: res.headers,
+      body: res.rawBody || '',
+      isBase64Encoded: true,
+    };
+  }
+
   return {
     statusCode: res.status,
     headers: res.headers,
