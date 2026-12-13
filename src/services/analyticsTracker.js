@@ -57,6 +57,7 @@ function shouldTrackMovieView(movieKey) {
 }
 
 export async function trackPageView(pathname) {
+  if (!rtdb) return;
   const rawPath = String(pathname || '/').split('?')[0].split('#')[0];
   const cleanPath = (rawPath.startsWith('/') ? rawPath : `/${rawPath}`).slice(0, 120);
   if (!shouldTrackPageView(cleanPath)) return;
@@ -81,6 +82,7 @@ export async function trackPageView(pathname) {
 }
 
 export async function trackMovieView(movieId, title) {
+  if (!rtdb) return;
   const cleanId = sanitizeText(movieId, 120);
   if (!cleanId || /[.#$[\]/]/.test(cleanId)) return;
   const dateKey = getTodayKey();
@@ -106,6 +108,7 @@ export async function trackMovieView(movieId, title) {
 }
 
 export async function trackMovieDownload(movieId, title) {
+  if (!rtdb) return;
   const cleanId = sanitizeText(movieId, 120);
   if (!cleanId || /[.#$[\]/]/.test(cleanId)) return;
 

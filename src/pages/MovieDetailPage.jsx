@@ -75,6 +75,34 @@ export default function MovieDetailPage() {
     setLoading(true);
     setError('');
 
+    const loadFallbackMovie = async () => {
+      try {
+        const localMatch = await findCatalogMovieById(id);
+        if (localMatch) {
+          if (!cancelled) setMovie(localMatch);
+          return;
+        }
+        const tursoMovie = await fetchMovieByIdFromTurso(id).catch(() => null);
+        if (tursoMovie) {
+          if (!cancelled) setMovie(tursoMovie);
+          return;
+        }
+        const data = await fetchMovieDetail(id);
+        if (!cancelled) setMovie(data);
+      } catch (err) {
+        if (!cancelled) setError(err.message || 'Could not load movie details.');
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    };
+
+    if (!rtdb) {
+      loadFallbackMovie();
+      return () => {
+        cancelled = true;
+      };
+    }
+
     const customRef = ref(rtdb, `custom_movies/${id}`);
     const unsubCustom = onValue(
       customRef,
@@ -86,44 +114,10 @@ export default function MovieDetailPage() {
           }
           return;
         }
-        try {
-          const localMatch = await findCatalogMovieById(id);
-          if (localMatch) {
-            if (!cancelled) setMovie(localMatch);
-            return;
-          }
-          const tursoMovie = await fetchMovieByIdFromTurso(id).catch(() => null);
-          if (tursoMovie) {
-            if (!cancelled) setMovie(tursoMovie);
-            return;
-          }
-          const data = await fetchMovieDetail(id);
-          if (!cancelled) setMovie(data);
-        } catch (err) {
-          if (!cancelled) setError(err.message || 'Could not load movie details.');
-        } finally {
-          if (!cancelled) setLoading(false);
-        }
+        await loadFallbackMovie();
       },
       async () => {
-        try {
-          const localMatch = await findCatalogMovieById(id);
-          if (localMatch) {
-            if (!cancelled) setMovie(localMatch);
-            return;
-          }
-          const tursoMovie = await fetchMovieByIdFromTurso(id).catch(() => null);
-          if (tursoMovie) {
-            if (!cancelled) setMovie(tursoMovie);
-            return;
-          }
-          const data = await fetchMovieDetail(id);
-          if (!cancelled) setMovie(data);
-        } catch (err) {
-          if (!cancelled) setError(err.message || 'Could not load movie details.');
-        } finally {
-          if (!cancelled) setLoading(false);
-        }
+        await loadFallbackMovie();
       }
     );
 
@@ -141,6 +135,7 @@ export default function MovieDetailPage() {
 
   // Live comments listener
   useEffect(() => {
+    if (!rtdb) return undefined;
     const commentsRef = ref(rtdb, `comments/${id}`);
     const unsub = onValue(commentsRef, (snap) => {
       const data = snap.val() || {};
@@ -154,7 +149,7 @@ export default function MovieDetailPage() {
 
   // Live watchlist listener for current user
   useEffect(() => {
-    if (!user) return undefined;
+    if (!user || !rtdb) return undefined;
     const watchRef = ref(rtdb, `watchlist/${user.uid}/movieId_${id}`);
     const unsub = onValue(watchRef, (snap) => {
       setInWatchlist(snap.exists());
@@ -164,6 +159,7 @@ export default function MovieDetailPage() {
 
   // Live presence counter with onDisconnect()
   useEffect(() => {
+    if (!rtdb) return undefined;
     const presenceListRef = ref(rtdb, `presence/${id}`);
     const unsubCount = onValue(presenceListRef, (snap) => {
       const val = snap.val() || {};
@@ -479,6 +475,11 @@ export default function MovieDetailPage() {
       return;
     }
 
+    if (!rtdb) {
+      setActionError('Cloud watchlist requires Firebase configuration.');
+      return;
+    }
+
     const watchRef = ref(rtdb, `watchlist/${user.uid}/movieId_${id}`);
     try {
       if (inWatchlist) {
@@ -500,6 +501,10 @@ export default function MovieDetailPage() {
 
   const handleCommentSubmit = async (e) => {
     e.preventDefault();
+    if (!rtdb) {
+      setActionError('Comments require Firebase configuration.');
+      return;
+    }
     const trimmed = sanitizeText(commentText, 500);
     if (!user || !trimmed) return;
     const now = Date.now();
@@ -523,7 +528,7 @@ export default function MovieDetailPage() {
   };
 
   const handleDeleteComment = async (comment) => {
-    if (!user || !comment?.commentId) return;
+    if (!rtdb || !user || !comment?.commentId) return;
     if (user.uid !== comment.uid && !isSuperAdmin) return;
     try {
       await remove(ref(rtdb, `comments/${id}/${comment.commentId}`));

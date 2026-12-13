@@ -12,7 +12,7 @@ const MAX_FAILED_ATTEMPTS = 5;
 const LOCKOUT_DURATION_MS = 30 * 1000;
 
 export default function LoginPage() {
-  const { signInWithGoogle, signInWithEmail, signUpWithEmail } = useAuth();
+  const { signInWithGoogle, signInWithEmail, signUpWithEmail, isFirebaseConfigured } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const redirectTo = location.state?.from?.pathname || '/';
@@ -126,6 +126,12 @@ export default function LoginPage() {
             Save your watchlist, view verified ratings, and join live discussions.
           </p>
         </div>
+
+        {!isFirebaseConfigured && (
+          <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
+            Firebase environment variables (`VITE_FIREBASE_*`) are missing in this deployment. Add them in Netlify Environment Variables and redeploy to enable login.
+          </div>
+        )}
 
         {error && (
           <div className="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-200">

@@ -8,7 +8,7 @@ import {
   updateProfile,
 } from 'firebase/auth';
 import { onValue, ref, serverTimestamp, set, update } from 'firebase/database';
-import { auth, googleProvider, rtdb } from '../firebase';
+import { auth, googleProvider, isFirebaseConfigured, rtdb } from '../firebase';
 import { sanitizeHttpUrl, sanitizeText } from '../utils/security';
 
 const AuthContext = createContext(null);
@@ -16,11 +16,17 @@ const AuthContext = createContext(null);
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [adminProfile, setAdminProfile] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [adminLoading, setAdminLoading] = useState(true);
-  const [rtdbError, setRtdbError] = useState('');
+  const [loading, setLoading] = useState(Boolean(auth && rtdb));
+  const [adminLoading, setAdminLoading] = useState(Boolean(auth && rtdb));
+  const [rtdbError, setRtdbError] = useState(
+    isFirebaseConfigured
+      ? ''
+      : 'Firebase environment variables are not configured on this deployment.'
+  );
 
   useEffect(() => {
+    if (!auth || !rtdb) return undefined;
+
     let unsubAdmin = null;
     let adminTimer = null;
 
@@ -113,12 +119,26 @@ export function AuthProvider({ children }) {
     };
   }, []);
 
-  const signInWithGoogle = () => signInWithPopup(auth, googleProvider);
+  const requireAuthInstance = () => {
+    if (!auth) {
+      throw new Error(
+        'Firebase authentication is not configured. Add VITE_FIREBASE_* keys in Netlify Environment Variables and redeploy.'
+      );
+    }
+  };
 
-  const signInWithEmail = (email, password) =>
-    signInWithEmailAndPassword(auth, email, password);
+  const signInWithGoogle = () => {
+    requireAuthInstance();
+    return signInWithPopup(auth, googleProvider);
+  };
+
+  const signInWithEmail = (email, password) => {
+    requireAuthInstance();
+    return signInWithEmailAndPassword(auth, email, password);
+  };
 
   const signUpWithEmail = async (email, password, displayName) => {
+    requireAuthInstance();
     const cred = await createUserWithEmailAndPassword(auth, email, password);
     if (displayName?.trim()) {
       await updateProfile(cred.user, { displayName: displayName.trim() });
@@ -126,7 +146,7 @@ export function AuthProvider({ children }) {
     return cred;
   };
 
-  const logout = () => signOut(auth);
+  const logout = () => (auth ? signOut(auth) : Promise.resolve());
 
   const isActiveAdmin = Boolean(adminProfile?.active);
   const isSuperAdmin = isActiveAdmin && adminProfile?.role === 'super_admin';
@@ -165,6 +185,7 @@ export function AuthProvider({ children }) {
       value={{
         user,
         loading,
+        isFirebaseConfigured,
         adminProfile,
         adminLoading,
         rtdbError,

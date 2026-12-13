@@ -19,6 +19,7 @@ export default function SearchPage() {
   const [visibleCount, setVisibleCount] = useState(40);
 
   useEffect(() => {
+    if (!rtdb) return undefined;
     let firebaseResponded = false;
     const fallbackTimer = setTimeout(async () => {
       if (!firebaseResponded) {

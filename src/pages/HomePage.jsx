@@ -120,6 +120,7 @@ export default function HomePage() {
   const [refreshingFeeds, setRefreshingFeeds] = useState(false);
 
   useEffect(() => {
+    if (!rtdb) return undefined;
     const unsubCategories = onValue(
       ref(rtdb, 'settings/categories'),
       (snap) => {
@@ -138,6 +139,7 @@ export default function HomePage() {
   }, []);
 
   useEffect(() => {
+    if (!rtdb) return undefined;
     let firebaseResponded = false;
     const fallbackTimer = setTimeout(async () => {
       if (!firebaseResponded) {

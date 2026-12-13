@@ -21,12 +21,12 @@ function readGuestWatchlist() {
 
 export default function WatchlistPage() {
   const { user } = useAuth();
-  const [movies, setMovies] = useState(() => (user ? [] : readGuestWatchlist()));
-  const [loading, setLoading] = useState(Boolean(user));
+  const [movies, setMovies] = useState(() => (user && rtdb ? [] : readGuestWatchlist()));
+  const [loading, setLoading] = useState(Boolean(user && rtdb));
   const [error, setError] = useState('');
 
   useEffect(() => {
-    if (!user) return undefined;
+    if (!user || !rtdb) return undefined;
     const watchRef = ref(rtdb, `watchlist/${user.uid}`);
 
     const unsub = onValue(

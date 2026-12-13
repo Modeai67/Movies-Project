@@ -127,6 +127,7 @@ export default function AdminPage() {
   const {
     user,
     loading,
+    isFirebaseConfigured,
     adminProfile,
     adminLoading,
     isActiveAdmin,
@@ -184,6 +185,7 @@ export default function AdminPage() {
   const fileInputRef = useRef(null);
 
   useEffect(() => {
+    if (!rtdb) return undefined;
     const unsubCategories = onValue(
       ref(rtdb, 'settings/categories'),
       (snap) => {
@@ -202,7 +204,7 @@ export default function AdminPage() {
   }, []);
 
   useEffect(() => {
-    if (!user || !isActiveAdmin) return undefined;
+    if (!user || !isActiveAdmin || !rtdb) return undefined;
 
     const unsubMovies = onValue(
       ref(rtdb, 'custom_movies'),
@@ -230,7 +232,7 @@ export default function AdminPage() {
   }, [user, isActiveAdmin]);
 
   useEffect(() => {
-    if (!isSuperAdmin) return undefined;
+    if (!isSuperAdmin || !rtdb) return undefined;
     const unsubAdmins = onValue(
       ref(rtdb, 'admins'),
       (snap) => {
@@ -267,7 +269,7 @@ export default function AdminPage() {
   }, [isSuperAdmin]);
 
   useEffect(() => {
-    if (!isActiveAdmin || !adminPermissions.canViewAnalytics) return undefined;
+    if (!isActiveAdmin || !adminPermissions.canViewAnalytics || !rtdb) return undefined;
     const unsubDaily = onValue(ref(rtdb, 'analytics/daily'), (snap) => {
       setDailyStats(snap.val() || {});
     });
@@ -410,6 +412,24 @@ export default function AdminPage() {
     return (
       <div className="min-h-[60vh] flex items-center justify-center">
         <div className="h-10 w-10 rounded-full border-4 border-red-600 border-t-transparent animate-spin" />
+      </div>
+    );
+  }
+
+  if (!isFirebaseConfigured) {
+    return (
+      <div className="max-w-lg mx-auto px-4 py-16">
+        <div className="rounded-2xl bg-[#131722] border border-amber-500/40 p-6 sm:p-8 space-y-4 text-center">
+          <div className="w-12 h-12 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-400 grid place-items-center mx-auto">
+            <ShieldAlert size={24} />
+          </div>
+          <h1 className="font-['Outfit',sans-serif] text-2xl font-bold text-white">
+            Firebase Setup Required
+          </h1>
+          <p className="text-sm text-slate-300">
+            Add your <code>VITE_FIREBASE_*</code> variables in Netlify Environment Variables (or local <code>.env</code>) and redeploy to activate Admin Portal.
+          </p>
+        </div>
       </div>
     );
   }

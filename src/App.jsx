@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { Component, useEffect } from 'react';
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import Navbar from './components/Navbar';
 import { AuthProvider, useAuth } from './context/AuthContext';
@@ -9,6 +9,42 @@ import MovieDetailPage from './pages/MovieDetailPage';
 import SearchPage from './pages/SearchPage';
 import WatchlistPage from './pages/WatchlistPage';
 import { trackPageView } from './services/analyticsTracker';
+
+class AppErrorBoundary extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { error: null };
+  }
+
+  static getDerivedStateFromError(error) {
+    return { error };
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="min-h-screen flex items-center justify-center bg-[#0b0d13] text-slate-100 px-4">
+          <div className="max-w-md w-full rounded-2xl bg-[#131722] border border-red-500/40 p-6 text-center space-y-4">
+            <h1 className="font-['Outfit',sans-serif] text-xl font-bold text-white">
+              Something went wrong
+            </h1>
+            <p className="text-xs text-slate-400 break-words">
+              {this.state.error?.message || 'Unexpected runtime error.'}
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-semibold cursor-pointer"
+            >
+              Reload Page
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 function AnalyticsRouteTracker() {
   const location = useLocation();
@@ -36,25 +72,27 @@ function Footer() {
 
 export default function App() {
   return (
-    <BrowserRouter>
-      <AuthProvider>
-        <AnalyticsRouteTracker />
-        <div className="min-h-screen flex flex-col bg-[#0b0d13] text-slate-100">
-          <Navbar />
-          <main className="flex-1">
-            <Routes>
-              <Route path="/" element={<HomePage />} />
-              <Route path="/movie/:id" element={<MovieDetailPage />} />
-              <Route path="/search" element={<SearchPage />} />
-              <Route path="/watchlist" element={<WatchlistPage />} />
-              <Route path="/admin" element={<AdminPage />} />
-              <Route path="/login" element={<LoginPage />} />
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
-          </main>
-          <Footer />
-        </div>
-      </AuthProvider>
-    </BrowserRouter>
+    <AppErrorBoundary>
+      <BrowserRouter>
+        <AuthProvider>
+          <AnalyticsRouteTracker />
+          <div className="min-h-screen flex flex-col bg-[#0b0d13] text-slate-100">
+            <Navbar />
+            <main className="flex-1">
+              <Routes>
+                <Route path="/" element={<HomePage />} />
+                <Route path="/movie/:id" element={<MovieDetailPage />} />
+                <Route path="/search" element={<SearchPage />} />
+                <Route path="/watchlist" element={<WatchlistPage />} />
+                <Route path="/admin" element={<AdminPage />} />
+                <Route path="/login" element={<LoginPage />} />
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </main>
+            <Footer />
+          </div>
+        </AuthProvider>
+      </BrowserRouter>
+    </AppErrorBoundary>
   );
 }
