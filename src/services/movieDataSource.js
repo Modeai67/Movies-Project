@@ -1,6 +1,7 @@
 import { onValue, ref } from 'firebase/database';
 import { findCatalogMovieById } from '../data/catalogMovies';
 import { rtdb } from '../firebase';
+import { readMoviesSnapshot, writeMoviesSnapshot } from './localMoviesCache';
 import { fetchMovieDetail } from './tmdb';
 import { fetchMovieByIdFromTurso, fetchMoviesFromTurso } from './tursoBackup';
 
@@ -15,12 +16,16 @@ export function markRtdbDegraded() {
 }
 
 /**
- * Race Firebase RTDB and Turso database in parallel:
- * - Whichever loads non-empty movie data FIRST is rendered immediately.
- * - If Firebase hits quota/limit/error or fails, seamlessly uses Turso with zero hang.
+ * Race Local IndexedDB Cache, Firebase RTDB, and Turso database in parallel:
+ * - Instant initial render from local cache (~15ms) when `cacheKey` is supplied.
+ * - Whichever remote DB (Firebase or Turso) loads FIRST replaces cache immediately.
+ * - With `preferRealtime: true` (Admin), Firebase RTDB realtime `onValue` updates ALWAYS stay live
+ *   even when Turso/cache won the initial speed race, and falls back to live Turso polling if RTDB fails.
  */
 export function subscribeFastestMoviesFeed({
   includeDrafts = false,
+  preferRealtime = false,
+  cacheKey = '',
   onMovies,
   onSourceChange,
 }) {
@@ -30,26 +35,57 @@ export function subscribeFastestMoviesFeed({
   let deliveredNewestAt = 0;
   let tursoSnapshot = [];
   let unsubFirebase = null;
+  let failoverPollTimer = null;
 
   const getMaxUpdated = (list) => {
     let max = 0;
-    for (let i = 0; i < Math.min(list.length, 40); i++) {
+    for (let i = 0; i < list.length; i++) {
       const ts = Number(list[i]?.updatedAt || list[i]?.createdAt || 0);
       if (ts > max) max = ts;
     }
     return max;
   };
 
+  const startTursoFailoverPolling = () => {
+    if (!preferRealtime || failoverPollTimer) return;
+    failoverPollTimer = setInterval(() => {
+      if (!active || winnerSource === 'firebase') return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      fetchMoviesFromTurso({ includeDrafts, forceFresh: true })
+        .then((freshList) => {
+          if (!active || winnerSource === 'firebase' || freshList.length === 0) return;
+          const newestAt = getMaxUpdated(freshList);
+          if (freshList.length !== deliveredCount || newestAt > deliveredNewestAt) {
+            deliveredCount = freshList.length;
+            deliveredNewestAt = newestAt;
+            tursoSnapshot = freshList;
+            if (cacheKey) writeMoviesSnapshot(cacheKey, freshList);
+            onMovies(freshList);
+            onSourceChange?.('turso');
+          }
+        })
+        .catch(() => {});
+    }, 15000);
+  };
+
   const applyMovies = (list, source, allowOverrideWinner = false) => {
     if (!active || !Array.isArray(list) || list.length === 0) return;
     const newestAt = getMaxUpdated(list);
 
-    if (!winnerSource) {
+    if (source !== 'cache' && cacheKey) {
+      writeMoviesSnapshot(cacheKey, list);
+    }
+
+    if (!winnerSource || (winnerSource === 'cache' && source !== 'cache')) {
       winnerSource = source;
       deliveredCount = list.length;
       deliveredNewestAt = newestAt;
       onMovies(list);
       onSourceChange?.(source);
+      if (source === 'firebase' && failoverPollTimer) {
+        clearInterval(failoverPollTimer);
+        failoverPollTimer = null;
+      }
       return;
     }
 
@@ -61,19 +97,33 @@ export function subscribeFastestMoviesFeed({
       return;
     }
 
-    // If Firebase arrives later with newer data/realtime edits while Turso won the race,
-    // upgrade quietly only when Firebase actually has fresher or different record counts
+    // In preferRealtime mode (Admin), always promote Firebase once RTDB connects so live edits never drop.
+    // Otherwise promote Firebase when count or any item's timestamp is fresher than the fast Turso edge cache.
     if (
       allowOverrideWinner &&
-      (list.length !== deliveredCount || newestAt > deliveredNewestAt)
+      (preferRealtime || list.length !== deliveredCount || newestAt > deliveredNewestAt)
     ) {
       winnerSource = source;
       deliveredCount = list.length;
       deliveredNewestAt = newestAt;
+      if (failoverPollTimer) {
+        clearInterval(failoverPollTimer);
+        failoverPollTimer = null;
+      }
       onMovies(list);
       onSourceChange?.(source);
     }
   };
+
+  // Track 0: Instant local IndexedDB cache (~15ms) while remote streams connect
+  if (cacheKey) {
+    readMoviesSnapshot(cacheKey)
+      .then((cachedList) => {
+        if (!active || !cachedList?.length) return;
+        applyMovies(cachedList, 'cache', false);
+      })
+      .catch(() => {});
+  }
 
   // Track 1: Turso fast edge fetch (parallel from t = 0)
   fetchMoviesFromTurso({ includeDrafts })
@@ -81,6 +131,9 @@ export function subscribeFastestMoviesFeed({
       if (!active || tursoList.length === 0) return;
       tursoSnapshot = tursoList;
       applyMovies(tursoList, 'turso', false);
+      if (!isRtdbHealthyNow() && preferRealtime) {
+        startTursoFailoverPolling();
+      }
     })
     .catch(() => {});
 
@@ -97,22 +150,29 @@ export function subscribeFastestMoviesFeed({
 
         if (list.length > 0) {
           applyMovies(list, 'firebase', true);
-        } else if (tursoSnapshot.length > 0 && !winnerSource) {
+        } else if (tursoSnapshot.length > 0 && (!winnerSource || winnerSource === 'cache')) {
           applyMovies(tursoSnapshot, 'turso', false);
+          startTursoFailoverPolling();
         }
       },
       () => {
         markRtdbDegraded();
-        if (active && tursoSnapshot.length > 0 && !winnerSource) {
-          applyMovies(tursoSnapshot, 'turso', false);
+        if (active) {
+          if (tursoSnapshot.length > 0 && (!winnerSource || winnerSource === 'cache')) {
+            applyMovies(tursoSnapshot, 'turso', false);
+          }
+          startTursoFailoverPolling();
         }
       }
     );
+  } else {
+    startTursoFailoverPolling();
   }
 
   return () => {
     active = false;
     if (unsubFirebase) unsubFirebase();
+    if (failoverPollTimer) clearInterval(failoverPollTimer);
   };
 }
 
@@ -236,3 +296,4 @@ export function subscribeFastestMovieById(
     if (unsubFirebase) unsubFirebase();
   };
 }
+

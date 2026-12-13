@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, Navigate, useLocation } from 'react-router-dom';
 import {
+  limitToLast,
   onValue,
+  orderByKey,
   push,
+  query,
   ref,
   remove,
   set,
@@ -35,7 +38,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { mergeWithCatalog, useCatalogMovies } from '../data/catalogMovies';
+import { loadCatalogMovies, mergeWithCatalog } from '../data/catalogMovies';
 import { DEFAULT_CATEGORIES, mergeCategories } from '../data/categories';
 import { rtdb } from '../firebase';
 import { getTodayKey } from '../services/analyticsTracker';
@@ -50,6 +53,7 @@ import {
 } from '../services/ratingEnricher';
 import {
   deleteMovieFromTurso,
+  fetchAnalyticsFromTurso,
   probeTursoAvailability,
   syncMovieToTurso,
   syncMoviesBatchToTurso,
@@ -205,6 +209,7 @@ export default function AdminPage() {
   const [usersList, setUsersList] = useState([]);
   const [moviesList, setMoviesList] = useState([]);
   const [dailyStats, setDailyStats] = useState({});
+  const [tursoDailyStats, setTursoDailyStats] = useState({});
   const [visitorsByDay, setVisitorsByDay] = useState({});
   const [movieStats, setMovieStats] = useState({});
 
@@ -216,6 +221,7 @@ export default function AdminPage() {
   const [copiedUid, setCopiedUid] = useState(false);
   const [tursoReady, setTursoReady] = useState(null);
   const [activeMoviesSource, setActiveMoviesSource] = useState('');
+  const [lastSyncedAt, setLastSyncedAt] = useState(0);
 
   // Sub-admin grant form
   const [newAdminUid, setNewAdminUid] = useState('');
@@ -233,7 +239,6 @@ export default function AdminPage() {
   const [newAdminCategoryAccess, setNewAdminCategoryAccess] = useState('all');
   const [newAdminAllowedCategories, setNewAdminAllowedCategories] = useState({});
   const [adminLogs, setAdminLogs] = useState([]);
-  const catalogMovies = useCatalogMovies();
   const [adminVisibleCount, setAdminVisibleCount] = useState(50);
 
   // Categories, search, filter, bulk & import tools
@@ -283,7 +288,12 @@ export default function AdminPage() {
 
     return subscribeFastestMoviesFeed({
       includeDrafts: true,
-      onMovies: (list) => setMoviesList(list),
+      preferRealtime: true,
+      cacheKey: `admin_movies_${user.uid}`,
+      onMovies: (list) => {
+        setMoviesList(list);
+        setLastSyncedAt(Date.now());
+      },
       onSourceChange: (src) => setActiveMoviesSource(src),
     });
   }, [user, isActiveAdmin]);
@@ -298,6 +308,11 @@ export default function AdminPage() {
       },
       () => {}
     );
+    return () => unsubAdmins();
+  }, [isSuperAdmin]);
+
+  useEffect(() => {
+    if (!isSuperAdmin || tab !== 'admins' || !rtdb) return undefined;
     const unsubUsers = onValue(
       ref(rtdb, 'users'),
       (snap) => {
@@ -306,42 +321,86 @@ export default function AdminPage() {
       },
       () => {}
     );
-    const unsubLogs = onValue(
+    const logsQuery = query(
       ref(rtdb, 'admin_logs'),
+      orderByKey(),
+      limitToLast(100)
+    );
+    const unsubLogs = onValue(
+      logsQuery,
       (snap) => {
         const data = snap.val() || {};
         const list = Object.entries(data)
           .map(([id, val]) => ({ id, ...val }))
-          .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
-          .slice(0, 100);
+          .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
         setAdminLogs(list);
       },
       () => {}
     );
     return () => {
-      unsubAdmins();
       unsubUsers();
       unsubLogs();
     };
-  }, [isSuperAdmin]);
+  }, [isSuperAdmin, tab]);
 
   useEffect(() => {
-    if (!isActiveAdmin || !adminPermissions.canViewAnalytics || !rtdb) return undefined;
-    const unsubDaily = onValue(ref(rtdb, 'analytics/daily'), (snap) => {
-      setDailyStats(snap.val() || {});
-    });
-    const unsubVisitors = onValue(ref(rtdb, 'analytics/visitors'), (snap) => {
-      setVisitorsByDay(snap.val() || {});
-    });
-    const unsubMovieStats = onValue(ref(rtdb, 'analytics/movies'), (snap) => {
-      setMovieStats(snap.val() || {});
-    });
+    if (!isActiveAdmin || !adminPermissions.canViewAnalytics || tab !== 'analytics') {
+      return undefined;
+    }
+
+    let cancelled = false;
+    fetchAnalyticsFromTurso()
+      .then((stats) => {
+        if (!cancelled && stats && Object.keys(stats).length > 0) {
+          setTursoDailyStats(stats);
+        }
+      })
+      .catch(() => {});
+
+    if (!rtdb || !isRtdbHealthyNow()) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const dailyQuery = query(
+      ref(rtdb, 'analytics/daily'),
+      orderByKey(),
+      limitToLast(60)
+    );
+    const visitorsQuery = query(
+      ref(rtdb, 'analytics/visitors'),
+      orderByKey(),
+      limitToLast(30)
+    );
+    const unsubDaily = onValue(
+      dailyQuery,
+      (snap) => {
+        setDailyStats(snap.val() || {});
+      },
+      () => markRtdbDegraded()
+    );
+    const unsubVisitors = onValue(
+      visitorsQuery,
+      (snap) => {
+        setVisitorsByDay(snap.val() || {});
+      },
+      () => markRtdbDegraded()
+    );
+    const unsubMovieStats = onValue(
+      ref(rtdb, 'analytics/movies'),
+      (snap) => {
+        setMovieStats(snap.val() || {});
+      },
+      () => markRtdbDegraded()
+    );
     return () => {
+      cancelled = true;
       unsubDaily();
       unsubVisitors();
       unsubMovieStats();
     };
-  }, [isActiveAdmin, adminPermissions.canViewAnalytics]);
+  }, [isActiveAdmin, adminPermissions.canViewAnalytics, tab]);
 
   const categories = useMemo(
     () => mergeCategories(customCategories),
@@ -364,60 +423,66 @@ export default function AdminPage() {
     ? movieForm.category
     : accessibleCategories[0] || '';
 
-  const categoryCounts = useMemo(() => {
+  const {
+    categoryCounts,
+    movieStatsSummary,
+    duplicateRemoteMovies,
+    workingLinksSet,
+  } = useMemo(() => {
     const counts = {};
     for (const c of categories) counts[c] = 0;
-    for (const m of moviesList) {
-      const cat = m.category || 'Uncategorized';
-      counts[cat] = (counts[cat] || 0) + 1;
-    }
-    return counts;
-  }, [categories, moviesList]);
 
-  const movieStatsSummary = useMemo(() => {
     let featuredCount = 0;
     let draftCount = 0;
     let missingLinksCount = 0;
-    for (const m of moviesList) {
-      if (m.featured) featuredCount++;
-      if (m.status === 'draft') draftCount++;
-      if (!getMovieLinkStats(m).hasWorkingLinks) missingLinksCount++;
-    }
-    return {
-      total: moviesList.length,
-      featuredCount,
-      draftCount,
-      missingLinksCount,
-    };
-  }, [moviesList]);
-
-  const duplicateRemoteMovies = useMemo(() => {
     const bestByKey = new Map();
     const extras = [];
+    const workingSet = new Set();
+
     for (const m of moviesList) {
+      const cat = m.category || 'Uncategorized';
+      counts[cat] = (counts[cat] || 0) + 1;
+      if (m.featured) featuredCount++;
+      if (m.status === 'draft') draftCount++;
+
+      if (getMovieLinkStats(m).hasWorkingLinks) {
+        workingSet.add(String(m.id));
+      } else {
+        missingLinksCount++;
+      }
+
       const key = movieIdentityKey(m);
       const prev = bestByKey.get(key);
       if (!prev) {
         bestByKey.set(key, m);
-        continue;
-      }
-      if (scoreMovieForKeep(m) > scoreMovieForKeep(prev)) {
+      } else if (scoreMovieForKeep(m) > scoreMovieForKeep(prev)) {
         extras.push(prev);
         bestByKey.set(key, m);
       } else {
         extras.push(m);
       }
     }
-    return extras;
-  }, [moviesList]);
+
+    return {
+      categoryCounts: counts,
+      movieStatsSummary: {
+        total: moviesList.length,
+        featuredCount,
+        draftCount,
+        missingLinksCount,
+      },
+      duplicateRemoteMovies: extras,
+      workingLinksSet: workingSet,
+    };
+  }, [categories, moviesList]);
 
   const filteredMovies = useMemo(() => {
     const q = movieSearch.trim().toLowerCase();
-    let list = moviesList.filter((m) => {
+    const list = moviesList.filter((m) => {
       if (movieCategoryFilter !== 'All' && (m.category || '') !== movieCategoryFilter) {
         return false;
       }
-      if (movieSort === 'missing_links' && getMovieLinkStats(m).hasWorkingLinks) {
+      if (movieSort === 'missing_links' && workingLinksSet.has(String(m.id))) {
         return false;
       }
       if (movieSort === 'drafts' && m.status !== 'draft') return false;
@@ -433,14 +498,40 @@ export default function AdminPage() {
       );
     });
 
-    list = [...list].sort((a, b) => {
-      if (movieSort === 'title') return (a.title || '').localeCompare(b.title || '');
-      if (movieSort === 'year') return Number(b.year || 0) - Number(a.year || 0);
-      if (movieSort === 'rating') return Number(b.vote_average || 0) - Number(a.vote_average || 0);
-      return Number(b.createdAt || 0) - Number(a.createdAt || 0);
-    });
+    if (movieSort === 'title') {
+      return [...list].sort((a, b) => (a.title || '').localeCompare(b.title || ''));
+    }
+    if (movieSort === 'year') {
+      return [...list].sort((a, b) => Number(b.year || 0) - Number(a.year || 0));
+    }
+    if (movieSort === 'rating') {
+      return [...list].sort((a, b) => Number(b.vote_average || 0) - Number(a.vote_average || 0));
+    }
     return list;
-  }, [moviesList, movieCategoryFilter, movieSearch, movieSort]);
+  }, [moviesList, workingLinksSet, movieCategoryFilter, movieSearch, movieSort]);
+
+  const mergedDailyStats = useMemo(() => {
+    const merged = { ...tursoDailyStats };
+    for (const [dateKey, row] of Object.entries(dailyStats)) {
+      const prev = merged[dateKey] || {};
+      merged[dateKey] = {
+        date: dateKey,
+        pageViews: Math.max(Number(prev.pageViews || 0), Number(row?.pageViews || 0)),
+        movieViews: Math.max(Number(prev.movieViews || 0), Number(row?.movieViews || 0)),
+        downloads: Math.max(Number(prev.downloads || 0), Number(row?.downloads || 0)),
+        updatedAt: Math.max(Number(prev.updatedAt || 0), Number(row?.updatedAt || 0)),
+      };
+    }
+    return merged;
+  }, [dailyStats, tursoDailyStats]);
+
+  const topAnalyticsMovies = useMemo(
+    () =>
+      Object.values(movieStats)
+        .sort((a, b) => Number(b?.views || 0) - Number(a?.views || 0))
+        .slice(0, 100),
+    [movieStats]
+  );
 
   const filteredAdmins = useMemo(() => {
     const q = adminSearch.trim().toLowerCase();
@@ -1407,20 +1498,22 @@ export default function AdminPage() {
       setErrorMsg('You do not have permission to add movies to Firebase.');
       return;
     }
-    const targetMovies = catalogMovies.filter((m) => {
-      if (categoryOnly && movieCategoryFilter !== 'All' && m.category !== movieCategoryFilter) {
-        return false;
-      }
-      return adminPermissions.canAccessCategory(m.category);
-    });
-    if (targetMovies.length === 0) {
-      setErrorMsg('No local catalog movies match your category filter or permissions.');
-      return;
-    }
     setSaving(true);
     setErrorMsg('');
-    setStatusMsg('');
+    setStatusMsg('Loading local catalog database...');
     try {
+      const catalogMovies = await loadCatalogMovies();
+      const targetMovies = catalogMovies.filter((m) => {
+        if (categoryOnly && movieCategoryFilter !== 'All' && m.category !== movieCategoryFilter) {
+          return false;
+        }
+        return adminPermissions.canAccessCategory(m.category);
+      });
+      if (targetMovies.length === 0) {
+        setErrorMsg('No local catalog movies match your category filter or permissions.');
+        setStatusMsg('');
+        return;
+      }
       const summary = await writeMoviesBatchToFirebase(
         targetMovies,
         categoryOnly && movieCategoryFilter !== 'All'
@@ -1671,20 +1764,22 @@ export default function AdminPage() {
       setErrorMsg('You do not have permission to sync movies.');
       return;
     }
-    const targetMovies = catalogMovies.filter((m) => {
-      if (movieCategoryFilter !== 'All' && m.category !== movieCategoryFilter) {
-        return false;
-      }
-      return adminPermissions.canAccessCategory(m.category);
-    });
-    if (targetMovies.length === 0) {
-      setErrorMsg('No catalog movies match your current category filter or permissions.');
-      return;
-    }
     setSaving(true);
     setErrorMsg('');
-    setStatusMsg('');
+    setStatusMsg('Loading local catalog database...');
     try {
+      const catalogMovies = await loadCatalogMovies();
+      const targetMovies = catalogMovies.filter((m) => {
+        if (movieCategoryFilter !== 'All' && m.category !== movieCategoryFilter) {
+          return false;
+        }
+        return adminPermissions.canAccessCategory(m.category);
+      });
+      if (targetMovies.length === 0) {
+        setErrorMsg('No catalog movies match your current category filter or permissions.');
+        setStatusMsg('');
+        return;
+      }
       const summary = await writeMoviesBatchToFirebase(
         targetMovies,
         movieCategoryFilter !== 'All'
@@ -1732,17 +1827,19 @@ export default function AdminPage() {
       );
       return;
     }
-    const allToSync = mergeWithCatalog(moviesList, catalogMovies).filter((m) =>
-      movieCategoryFilter === 'All' ? true : m.category === movieCategoryFilter
-    );
-    if (allToSync.length === 0) {
-      setErrorMsg('No movies found to sync to Turso.');
-      return;
-    }
     setSaving(true);
     setErrorMsg('');
-    setStatusMsg('');
+    setStatusMsg('Loading local catalog database...');
     try {
+      const catalogMovies = await loadCatalogMovies();
+      const allToSync = mergeWithCatalog(moviesList, catalogMovies).filter((m) =>
+        movieCategoryFilter === 'All' ? true : m.category === movieCategoryFilter
+      );
+      if (allToSync.length === 0) {
+        setErrorMsg('No movies found to sync to Turso.');
+        setStatusMsg('');
+        return;
+      }
       const ok = await syncMoviesBatchToTurso(allToSync, (done, total) => {
         setStatusMsg(`Syncing ${done} / ${total} movies to Turso...`);
       });
@@ -1913,19 +2010,51 @@ export default function AdminPage() {
               {isSuperAdmin ? 'Super Admin' : 'Sub-Admin'}
             </span>
           </div>
-          <p className="text-xs text-slate-400">
-            Signed in as {user.email} •{' '}
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+            <span>Signed in as {user.email}</span>
+            <span>•</span>
             <span className={tursoReady ? 'text-emerald-400' : 'text-cyan-400'}>
               {tursoReady === null
                 ? 'Turso Edge: Checking...'
                 : tursoReady
                 ? 'Turso Edge: Connected'
                 : 'Turso Edge: CLI Mode (npm run sync-turso)'}
-              {activeMoviesSource
-                ? ` • Active Feed: ${activeMoviesSource === 'turso' ? 'Turso (Fastest)' : 'Firebase RTDB'}`
+            </span>
+            <span>•</span>
+            <span
+              className={`inline-flex items-center gap-1.5 font-semibold ${
+                activeMoviesSource === 'firebase'
+                  ? 'text-emerald-400'
+                  : activeMoviesSource === 'turso'
+                  ? 'text-cyan-300'
+                  : 'text-amber-300'
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  activeMoviesSource === 'firebase'
+                    ? 'bg-emerald-400 animate-pulse'
+                    : activeMoviesSource === 'turso'
+                    ? 'bg-cyan-400 animate-pulse'
+                    : 'bg-amber-400 animate-pulse'
+                }`}
+              />
+              {activeMoviesSource === 'firebase'
+                ? 'Live Realtime (Firebase RTDB)'
+                : activeMoviesSource === 'turso'
+                ? 'Live Failover (Turso Edge)'
+                : activeMoviesSource === 'cache'
+                ? 'Instant Cache • Syncing Live...'
+                : 'Connecting Live Feed...'}
+              {lastSyncedAt > 0
+                ? ` • ${new Date(lastSyncedAt).toLocaleTimeString([], {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
+                  })}`
                 : ''}
             </span>
-          </p>
+          </div>
           <div className="flex flex-wrap gap-1.5 pt-1">
             <span className="px-2 py-0.5 rounded bg-white/5 text-[11px] text-slate-300">
               Add: {adminPermissions.canAddMovies ? 'Yes' : 'No'}
@@ -2374,16 +2503,14 @@ export default function AdminPage() {
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
-                      disabled={saving || catalogMovies.length === 0}
+                      disabled={saving}
                       onClick={() => handleSyncCatalogToFirebase(movieCategoryFilter !== 'All')}
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
-                      title="Sync local catalog movies to Firebase RTDB"
+                      title="Lazy-load and sync local catalog movies to Firebase + Turso"
                     >
                       {movieCategoryFilter === 'All'
-                        ? `Sync Catalog (${catalogMovies.length})`
-                        : `Sync ${movieCategoryFilter} (${
-                            catalogMovies.filter((m) => m.category === movieCategoryFilter).length
-                          })`}
+                        ? 'Sync Catalog'
+                        : `Sync ${movieCategoryFilter}`}
                     </button>
                     <button
                       type="button"
@@ -2396,7 +2523,7 @@ export default function AdminPage() {
                     </button>
                     <button
                       type="button"
-                      disabled={saving || (moviesList.length === 0 && catalogMovies.length === 0)}
+                      disabled={saving}
                       onClick={handleSyncAllToTurso}
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
                     >
@@ -2404,7 +2531,7 @@ export default function AdminPage() {
                     </button>
                     <button
                       type="button"
-                      disabled={saving || catalogMovies.length === 0}
+                      disabled={saving}
                       onClick={handleSyncBothDatabases}
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
                       title="Sync catalog to both Firebase Realtime Database and Turso"
@@ -2603,17 +2730,24 @@ export default function AdminPage() {
                 )}
 
                 {filteredMovies.length === 0 ? (
-                  <p className="text-sm text-slate-400">
-                    {moviesList.length === 0
-                      ? 'No custom movies published yet. Add a movie or click Sync Catalog!'
-                      : 'No movies match your current search or category filter.'}
-                  </p>
+                  moviesList.length === 0 && !activeMoviesSource ? (
+                    <div className="py-10 flex flex-col items-center justify-center gap-2 text-sm text-slate-400">
+                      <div className="h-6 w-6 rounded-full border-2 border-red-500 border-t-transparent animate-spin" />
+                      <span>Loading live movies...</span>
+                    </div>
+                  ) : (
+                    <p className="text-sm text-slate-400">
+                      {moviesList.length === 0
+                        ? 'No custom movies published yet. Add a movie or click Sync Catalog!'
+                        : 'No movies match your current search or category filter.'}
+                    </p>
+                  )
                 ) : (
                   <div className="space-y-2.5 max-h-[68vh] overflow-y-auto pr-1">
                     {filteredMovies.slice(0, adminVisibleCount).map((m) => {
                       const canManageCategory = adminPermissions.canAccessCategory(m.category);
                       const isSelected = selectedMovieIds.includes(m.id);
-                      const hasLinks = getMovieLinkStats(m).hasWorkingLinks;
+                      const hasLinks = workingLinksSet.has(String(m.id));
                       return (
                         <div
                           key={m.id}
@@ -2804,18 +2938,18 @@ export default function AdminPage() {
       {tab === 'analytics' && (() => {
         const todayKey = getTodayKey();
         const allDates = Array.from(
-          new Set([...Object.keys(dailyStats), ...Object.keys(visitorsByDay)])
+          new Set([...Object.keys(mergedDailyStats), ...Object.keys(visitorsByDay)])
         ).sort((a, b) => b.localeCompare(a));
 
         const todayUnique = Object.keys(visitorsByDay[todayKey] || {}).length;
-        const todayViews = dailyStats[todayKey]?.pageViews || 0;
-        const todayDownloads = dailyStats[todayKey]?.downloads || 0;
+        const todayViews = mergedDailyStats[todayKey]?.pageViews || 0;
+        const todayDownloads = mergedDailyStats[todayKey]?.downloads || 0;
 
-        const totalViews = Object.values(dailyStats).reduce(
+        const totalViews = Object.values(mergedDailyStats).reduce(
           (sum, d) => sum + Number(d?.pageViews || 0),
           0
         );
-        const totalDownloads = Object.values(dailyStats).reduce(
+        const totalDownloads = Object.values(mergedDailyStats).reduce(
           (sum, d) => sum + Number(d?.downloads || 0),
           0
         );
@@ -2824,9 +2958,7 @@ export default function AdminPage() {
           0
         );
 
-        const topMovies = Object.values(movieStats).sort(
-          (a, b) => Number(b?.views || 0) - Number(a?.views || 0)
-        );
+        const topMovies = topAnalyticsMovies;
 
         const deleteDayRecord = async (dateKey) => {
           if (!isSuperAdmin) return;
@@ -2839,6 +2971,7 @@ export default function AdminPage() {
           if (!isSuperAdmin) return;
           if (!window.confirm('Delete ALL saved daily and movie analytics permanently?')) return;
           await remove(ref(rtdb, 'analytics'));
+          setTursoDailyStats({});
           setStatusMsg('All analytics history cleared.');
         };
 
@@ -2911,7 +3044,7 @@ export default function AdminPage() {
                       </thead>
                       <tbody className="divide-y divide-white/5">
                         {allDates.map((dateKey) => {
-                          const row = dailyStats[dateKey] || {};
+                          const row = mergedDailyStats[dateKey] || {};
                           const uniq = Object.keys(visitorsByDay[dateKey] || {}).length;
                           return (
                             <tr key={dateKey} className="text-slate-200">

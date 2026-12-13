@@ -141,17 +141,16 @@ export async function deleteMovieFromTurso(movieId) {
   return Boolean(res);
 }
 
-export async function fetchMoviesFromTurso({ includeDrafts = false } = {}) {
+export async function fetchMoviesFromTurso({ includeDrafts = false, forceFresh = false } = {}) {
   if (!isTursoConfigured()) return [];
-  if (!includeDrafts && cachedMovies.length > 0 && Date.now() - cachedMoviesAt < MOVIE_CACHE_TTL_MS) {
+  if (!includeDrafts && !forceFresh && cachedMovies.length > 0 && Date.now() - cachedMoviesAt < MOVIE_CACHE_TTL_MS) {
     return cachedMovies;
   }
   try {
-    const data = await callTursoProxy(
-      'fetchMovies',
-      includeDrafts ? { includeDrafts: '1' } : {},
-      { method: 'GET' }
-    );
+    const params = {};
+    if (includeDrafts) params.includeDrafts = '1';
+    if (forceFresh) params._t = Date.now();
+    const data = await callTursoProxy('fetchMovies', params, { method: 'GET' });
     const list = Array.isArray(data?.movies) ? data.movies : [];
     if (!includeDrafts && list.length > 0) {
       cachedMovies = list;
@@ -160,6 +159,20 @@ export async function fetchMoviesFromTurso({ includeDrafts = false } = {}) {
     return list;
   } catch {
     return [];
+  }
+}
+
+export async function fetchAnalyticsFromTurso() {
+  if (!isTursoConfigured()) return {};
+  try {
+    const data = await callTursoProxy(
+      'fetchAnalytics',
+      { _t: Date.now() },
+      { requireAuth: true, method: 'GET' }
+    );
+    return data?.dailyStats && typeof data.dailyStats === 'object' ? data.dailyStats : {};
+  } catch {
+    return {};
   }
 }
 

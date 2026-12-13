@@ -9,6 +9,7 @@ import {
 } from 'firebase/auth';
 import { onValue, ref, serverTimestamp, set, update } from 'firebase/database';
 import { auth, googleProvider, isFirebaseConfigured, rtdb } from '../firebase';
+import { clearMoviesSnapshot } from '../services/localMoviesCache';
 import { sanitizeHttpUrl, sanitizeText } from '../utils/security';
 
 const AuthContext = createContext(null);
@@ -47,43 +48,29 @@ export function AuthProvider({ children }) {
         setAdminLoading(true);
         setRtdbError('');
 
+        const isOwnerAccount =
+          firebaseUser.email?.toLowerCase() === 'myvideo9939@gmail.com' &&
+          firebaseUser.emailVerified === true;
+
         adminTimer = setTimeout(() => {
           setAdminLoading(false);
-          setRtdbError(
-            'Firebase Realtime Database did not respond. Make sure Realtime Database is created in Firebase Console and VITE_FIREBASE_DATABASE_URL in .env matches its exact URL.'
-          );
-        }, 4000);
-
-        if (firebaseUser.email?.toLowerCase() === 'myvideo9939@gmail.com') {
-          try {
-            await update(ref(rtdb, `admins/${firebaseUser.uid}`), {
-              uid: firebaseUser.uid,
-              email: sanitizeText(firebaseUser.email, 160),
-              displayName: sanitizeText(firebaseUser.displayName || 'Super Admin', 120),
-              role: 'super_admin',
-              active: true,
-              addedBy: firebaseUser.uid,
-            });
-          } catch {
-            // Will succeed once RTDB rules are published
+          if (isOwnerAccount) {
+            setAdminProfile((prev) =>
+              prev || {
+                uid: firebaseUser.uid,
+                email: firebaseUser.email,
+                role: 'super_admin',
+                active: true,
+                fallbackMode: true,
+              }
+            );
           }
-        }
+          setRtdbError(
+            'Firebase Realtime Database did not respond. Using Turso failover where available.'
+          );
+        }, 3000);
 
-        try {
-          await set(ref(rtdb, `users/${firebaseUser.uid}`), {
-            uid: firebaseUser.uid,
-            email: sanitizeText(firebaseUser.email || '', 160),
-            displayName: sanitizeText(
-              firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'Viewer',
-              100
-            ),
-            photoURL: sanitizeHttpUrl(firebaseUser.photoURL || '', 500),
-            lastSeen: serverTimestamp(),
-          });
-        } catch {
-          // Non-fatal if RTDB rules or network temporarily block write
-        }
-
+        // Attach realtime admin listener immediately without waiting on profile writes
         unsubAdmin = onValue(
           ref(rtdb, `admins/${firebaseUser.uid}`),
           (snap) => {
@@ -100,11 +87,43 @@ export function AuthProvider({ children }) {
           },
           (err) => {
             if (adminTimer) clearTimeout(adminTimer);
-            setAdminProfile(null);
+            setAdminProfile(
+              isOwnerAccount
+                ? {
+                    uid: firebaseUser.uid,
+                    email: firebaseUser.email,
+                    role: 'super_admin',
+                    active: true,
+                    fallbackMode: true,
+                  }
+                : null
+            );
             setRtdbError(err?.message || 'Permission denied reading admins.');
             setAdminLoading(false);
           }
         );
+
+        if (isOwnerAccount) {
+          update(ref(rtdb, `admins/${firebaseUser.uid}`), {
+            uid: firebaseUser.uid,
+            email: sanitizeText(firebaseUser.email, 160),
+            displayName: sanitizeText(firebaseUser.displayName || 'Super Admin', 120),
+            role: 'super_admin',
+            active: true,
+            addedBy: firebaseUser.uid,
+          }).catch(() => {});
+        }
+
+        set(ref(rtdb, `users/${firebaseUser.uid}`), {
+          uid: firebaseUser.uid,
+          email: sanitizeText(firebaseUser.email || '', 160),
+          displayName: sanitizeText(
+            firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'Viewer',
+            100
+          ),
+          photoURL: sanitizeHttpUrl(firebaseUser.photoURL || '', 500),
+          lastSeen: serverTimestamp(),
+        }).catch(() => {});
       } else {
         setAdminProfile(null);
         setRtdbError('');
@@ -146,7 +165,11 @@ export function AuthProvider({ children }) {
     return cred;
   };
 
-  const logout = () => (auth ? signOut(auth) : Promise.resolve());
+  const logout = () => {
+    const uid = auth?.currentUser?.uid;
+    if (uid) clearMoviesSnapshot(`admin_movies_${uid}`);
+    return auth ? signOut(auth) : Promise.resolve();
+  };
 
   const isActiveAdmin = Boolean(adminProfile?.active);
   const isSuperAdmin = isActiveAdmin && adminProfile?.role === 'super_admin';

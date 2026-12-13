@@ -1,8 +1,10 @@
 import {
   buildMovieUpsertStmt,
   ensureTursoServerSchema,
+  executeTursoReadWithSchema,
   getTursoServerConfig,
   parseTursoMovieRow,
+  parseTursoRowObject,
   tursoExecuteServer,
 } from './tursoClient.js';
 
@@ -13,12 +15,19 @@ const ANALYTICS_COLS = {
 };
 
 const OWNER_EMAIL = 'myvideo9939@gmail.com';
+const ADMIN_AUTH_CACHE_TTL_MS = 60 * 1000;
+const adminAuthCache = new Map();
 
 async function verifyFirebaseAdmin(authHeader, env = process.env) {
   const token = String(authHeader || '').replace(/^Bearer\s+/i, '').trim();
   const apiKey = env.VITE_FIREBASE_API_KEY || '';
   const dbUrl = String(env.VITE_FIREBASE_DATABASE_URL || '').replace(/\/$/, '');
   if (!token || !apiKey) return null;
+
+  const cached = adminAuthCache.get(token);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
 
   const lookupRes = await fetch(
     `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
@@ -35,29 +44,42 @@ async function verifyFirebaseAdmin(authHeader, env = process.env) {
   const uid = authUser?.localId;
   if (!uid) return null;
 
+  let resolvedCtx = null;
+
   if (dbUrl) {
     const adminRes = await fetch(
       `${dbUrl}/admins/${encodeURIComponent(uid)}.json?auth=${encodeURIComponent(token)}`
     ).catch(() => null);
     if (adminRes && adminRes.ok) {
       const adminProfile = await adminRes.json().catch(() => null);
-      if (adminProfile?.active) return { uid, adminProfile };
-      return null;
+      if (adminProfile?.active) resolvedCtx = { uid, adminProfile };
+      else return null;
     }
   }
 
   // Emergency failover: if Firebase RTDB itself is unreachable/quota-capped,
   // still allow verified owner account authenticated via Firebase Auth ID token
   if (
+    !resolvedCtx &&
     authUser?.email?.toLowerCase() === OWNER_EMAIL &&
     authUser?.emailVerified === true
   ) {
-    return {
+    resolvedCtx = {
       uid,
       adminProfile: { role: 'super_admin', active: true, categoryAccess: 'all' },
     };
   }
-  return null;
+
+  if (resolvedCtx) {
+    if (adminAuthCache.size >= 200) {
+      adminAuthCache.clear();
+    }
+    adminAuthCache.set(token, {
+      value: resolvedCtx,
+      expiresAt: Date.now() + ADMIN_AUTH_CACHE_TTL_MS,
+    });
+  }
+  return resolvedCtx;
 }
 
 function canAdminAccessCategory(adminProfile, category) {
@@ -98,8 +120,6 @@ export async function handleTursoRequest({
   }
 
   try {
-    await ensureTursoServerSchema(env);
-
     if (action === 'fetchMovies') {
       const includeDrafts = payload.includeDrafts === '1' || payload.includeDrafts === true;
       let allowDrafts = false;
@@ -112,7 +132,7 @@ export async function handleTursoRequest({
         ? 'SELECT * FROM custom_movies ORDER BY created_at DESC LIMIT 5000'
         : "SELECT * FROM custom_movies WHERE status IS NULL OR status != 'draft' ORDER BY created_at DESC LIMIT 5000";
 
-      const data = await tursoExecuteServer([{ sql }], env);
+      const data = await executeTursoReadWithSchema([{ sql }], env);
       const result = data?.results?.[0]?.response?.result;
       const movies = result ? (result.rows || []).map((r) => parseTursoMovieRow(result.cols, r)) : [];
       return {
@@ -130,7 +150,7 @@ export async function handleTursoRequest({
       if (!movieId) {
         return { status: 400, headers: { 'Content-Type': 'application/json' }, data: { error: 'Missing movieId' } };
       }
-      const data = await tursoExecuteServer(
+      const data = await executeTursoReadWithSchema(
         [{ sql: 'SELECT * FROM custom_movies WHERE id = ? LIMIT 1', args: [movieId] }],
         env
       );
@@ -143,6 +163,44 @@ export async function handleTursoRequest({
         data: { movie },
       };
     }
+
+    if (action === 'fetchAnalytics') {
+      const adminCtx = await verifyFirebaseAdmin(authHeader, env);
+      if (
+        !adminCtx ||
+        (adminCtx.adminProfile.role !== 'super_admin' &&
+          adminCtx.adminProfile.permissions?.canViewAnalytics === false)
+      ) {
+        return { status: 403, headers: { 'Content-Type': 'application/json' }, data: { error: 'Analytics permission required' } };
+      }
+      const data = await executeTursoReadWithSchema(
+        [{ sql: 'SELECT date, page_views, movie_views, downloads, updated_at FROM analytics_daily ORDER BY date DESC LIMIT 90' }],
+        env
+      );
+      const result = data?.results?.[0]?.response?.result;
+      const dailyStats = {};
+      if (result?.rows?.length) {
+        for (const row of result.rows) {
+          const obj = parseTursoRowObject(result.cols, row);
+          if (obj.date) {
+            dailyStats[obj.date] = {
+              date: obj.date,
+              pageViews: Number(obj.page_views || 0),
+              movieViews: Number(obj.movie_views || 0),
+              downloads: Number(obj.downloads || 0),
+              updatedAt: Number(obj.updated_at || 0),
+            };
+          }
+        }
+      }
+      return {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+        data: { dailyStats },
+      };
+    }
+
+    await ensureTursoServerSchema(env);
 
     if (method !== 'POST') {
       return { status: 405, headers: { 'Content-Type': 'application/json' }, data: { error: 'POST required for mutations' } };
@@ -224,3 +282,4 @@ export async function handleTursoRequest({
     return { status: 500, headers: { 'Content-Type': 'application/json' }, data: { error: err?.message || 'Server error' } };
   }
 }
+

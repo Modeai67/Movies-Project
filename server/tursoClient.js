@@ -119,6 +119,23 @@ export async function ensureTursoServerSchema(env = process.env, forceCheck = fa
   schemaEnsured = true;
 }
 
+/**
+ * Execute read SQL directly on cold starts without blocking on schema DDL roundtrips.
+ * Falls back to creating/migrating schema once only if tables/columns do not exist yet.
+ */
+export async function executeTursoReadWithSchema(statements, env = process.env) {
+  try {
+    return await tursoExecuteServer(statements, env);
+  } catch (err) {
+    const msg = String(err?.message || '').toLowerCase();
+    if (msg.includes('no such table') || msg.includes('no such column')) {
+      await ensureTursoServerSchema(env, true);
+      return tursoExecuteServer(statements, env);
+    }
+    throw err;
+  }
+}
+
 export function buildMovieUpsertStmt(movie) {
   return {
     sql: `INSERT OR REPLACE INTO custom_movies (
@@ -156,7 +173,7 @@ export function buildMovieUpsertStmt(movie) {
   };
 }
 
-export function parseTursoMovieRow(cols, row) {
+export function parseTursoRowObject(cols, row) {
   const obj = {};
   cols.forEach((col, i) => {
     const cell = row[i];
@@ -164,6 +181,11 @@ export function parseTursoMovieRow(cols, row) {
     else if (cell.type === 'integer' || cell.type === 'float') obj[col.name] = Number(cell.value);
     else obj[col.name] = cell.value;
   });
+  return obj;
+}
+
+export function parseTursoMovieRow(cols, row) {
+  const obj = parseTursoRowObject(cols, row);
   return {
     id: obj.id,
     title: obj.title,

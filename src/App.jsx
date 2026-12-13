@@ -1,14 +1,23 @@
-import { Component, useEffect } from 'react';
+import { Component, Suspense, lazy, useEffect } from 'react';
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import Navbar from './components/Navbar';
 import { AuthProvider, useAuth } from './context/AuthContext';
-import AdminPage from './pages/AdminPage';
 import HomePage from './pages/HomePage';
-import LoginPage from './pages/LoginPage';
-import MovieDetailPage from './pages/MovieDetailPage';
-import SearchPage from './pages/SearchPage';
-import WatchlistPage from './pages/WatchlistPage';
 import { trackPageView } from './services/analyticsTracker';
+
+const AdminPage = lazy(() => import('./pages/AdminPage'));
+const LoginPage = lazy(() => import('./pages/LoginPage'));
+const MovieDetailPage = lazy(() => import('./pages/MovieDetailPage'));
+const SearchPage = lazy(() => import('./pages/SearchPage'));
+const WatchlistPage = lazy(() => import('./pages/WatchlistPage'));
+
+function RouteLoader() {
+  return (
+    <div className="min-h-[60vh] flex items-center justify-center">
+      <div className="h-9 w-9 rounded-full border-4 border-red-600 border-t-transparent animate-spin" />
+    </div>
+  );
+}
 
 class AppErrorBoundary extends Component {
   constructor(props) {
@@ -79,15 +88,17 @@ export default function App() {
           <div className="min-h-screen flex flex-col bg-[#0b0d13] text-slate-100">
             <Navbar />
             <main className="flex-1">
-              <Routes>
-                <Route path="/" element={<HomePage />} />
-                <Route path="/movie/:id" element={<MovieDetailPage />} />
-                <Route path="/search" element={<SearchPage />} />
-                <Route path="/watchlist" element={<WatchlistPage />} />
-                <Route path="/admin" element={<AdminPage />} />
-                <Route path="/login" element={<LoginPage />} />
-                <Route path="*" element={<Navigate to="/" replace />} />
-              </Routes>
+              <Suspense fallback={<RouteLoader />}>
+                <Routes>
+                  <Route path="/" element={<HomePage />} />
+                  <Route path="/movie/:id" element={<MovieDetailPage />} />
+                  <Route path="/search" element={<SearchPage />} />
+                  <Route path="/watchlist" element={<WatchlistPage />} />
+                  <Route path="/admin" element={<AdminPage />} />
+                  <Route path="/login" element={<LoginPage />} />
+                  <Route path="*" element={<Navigate to="/" replace />} />
+                </Routes>
+              </Suspense>
             </main>
             <Footer />
           </div>
