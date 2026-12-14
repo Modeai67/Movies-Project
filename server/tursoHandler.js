@@ -1,5 +1,6 @@
 import {
   buildMovieUpsertStmt,
+  ensureApkTables,
   ensureTursoServerSchema,
   executeTursoReadWithSchema,
   getTursoServerConfig,
@@ -18,6 +19,18 @@ const OWNER_EMAIL = 'myvideo9939@gmail.com';
 const ADMIN_AUTH_CACHE_TTL_MS = 60 * 1000;
 const adminAuthCache = new Map();
 
+async function fetchWithShortTimeout(url, options = {}, timeoutMs = 3500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function verifyFirebaseAdmin(authHeader, env = process.env) {
   const token = String(authHeader || '').replace(/^Bearer\s+/i, '').trim();
   const apiKey = env.VITE_FIREBASE_API_KEY || '';
@@ -29,14 +42,15 @@ async function verifyFirebaseAdmin(authHeader, env = process.env) {
     return cached.value;
   }
 
-  const lookupRes = await fetch(
+  const lookupRes = await fetchWithShortTimeout(
     `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ idToken: token }),
-    }
-  ).catch(() => null);
+    },
+    3500
+  );
   if (!lookupRes || !lookupRes.ok) return null;
 
   const lookupData = await lookupRes.json().catch(() => null);
@@ -46,21 +60,8 @@ async function verifyFirebaseAdmin(authHeader, env = process.env) {
 
   let resolvedCtx = null;
 
-  if (dbUrl) {
-    const adminRes = await fetch(
-      `${dbUrl}/admins/${encodeURIComponent(uid)}.json?auth=${encodeURIComponent(token)}`
-    ).catch(() => null);
-    if (adminRes && adminRes.ok) {
-      const adminProfile = await adminRes.json().catch(() => null);
-      if (adminProfile?.active) resolvedCtx = { uid, adminProfile };
-      else return null;
-    }
-  }
-
-  // Emergency failover: if Firebase RTDB itself is unreachable/quota-capped,
-  // still allow verified owner account authenticated via Firebase Auth ID token
+  // Check verified owner email immediately so RTDB slowness never delays owner APK uploads
   if (
-    !resolvedCtx &&
     authUser?.email?.toLowerCase() === OWNER_EMAIL &&
     authUser?.emailVerified === true
   ) {
@@ -68,6 +69,19 @@ async function verifyFirebaseAdmin(authHeader, env = process.env) {
       uid,
       adminProfile: { role: 'super_admin', active: true, categoryAccess: 'all' },
     };
+  }
+
+  if (!resolvedCtx && dbUrl) {
+    const adminRes = await fetchWithShortTimeout(
+      `${dbUrl}/admins/${encodeURIComponent(uid)}.json?auth=${encodeURIComponent(token)}`,
+      {},
+      3000
+    );
+    if (adminRes && adminRes.ok) {
+      const adminProfile = await adminRes.json().catch(() => null);
+      if (adminProfile?.active) resolvedCtx = { uid, adminProfile };
+      else return null;
+    }
   }
 
   if (resolvedCtx) {
@@ -253,12 +267,13 @@ export async function handleTursoRequest({
     if (action === 'fetchApkChunk') {
       const apkId = String(payload.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
       const chunkIndex = Number(payload.chunkIndex);
-      if (!apkId || !Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= 80) {
+      if (!apkId || !Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= 160) {
         return { status: 400, headers: { 'Content-Type': 'application/json' }, data: { error: 'Invalid chunk request' } };
       }
       const data = await executeTursoReadWithSchema(
         [{ sql: 'SELECT data_b64 FROM apk_chunks WHERE apk_id = ? AND chunk_index = ? LIMIT 1', args: [apkId, chunkIndex] }],
-        env
+        env,
+        true
       );
       const result = data?.results?.[0]?.response?.result;
       if (!result?.rows?.length) {
@@ -325,8 +340,6 @@ export async function handleTursoRequest({
       };
     }
 
-    await ensureTursoServerSchema(env);
-
     if (method !== 'POST') {
       return { status: 405, headers: { 'Content-Type': 'application/json' }, data: { error: 'POST required for mutations' } };
     }
@@ -337,7 +350,7 @@ export async function handleTursoRequest({
       if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey) || !col) {
         return { status: 400, headers: { 'Content-Type': 'application/json' }, data: { error: 'Invalid analytics parameters' } };
       }
-      await tursoExecuteServer(
+      await executeTursoReadWithSchema(
         [
           {
             sql: `INSERT INTO analytics_daily (date, ${col}, updated_at)
@@ -372,6 +385,7 @@ export async function handleTursoRequest({
       if (!canAdminAccessCategory(adminProfile, movie.category)) {
         return { status: 403, headers: { 'Content-Type': 'application/json' }, data: { error: 'Forbidden category' } };
       }
+      await ensureTursoServerSchema(env);
       await tursoExecuteServer([buildMovieUpsertStmt(movie)], env);
       return { status: 200, headers: { 'Content-Type': 'application/json' }, data: { ok: true } };
     }
@@ -385,6 +399,7 @@ export async function handleTursoRequest({
         (m) => m?.id && m?.title && canAdminAccessCategory(adminProfile, m.category)
       );
       if (allowed.length > 0) {
+        await ensureTursoServerSchema(env);
         await tursoExecuteServer(allowed.map(buildMovieUpsertStmt), env);
       }
       return { status: 200, headers: { 'Content-Type': 'application/json' }, data: { ok: true, count: allowed.length } };
@@ -399,14 +414,15 @@ export async function handleTursoRequest({
         return { status: 400, headers: { 'Content-Type': 'application/json' }, data: { error: 'Missing APK URL or version name' } };
       }
       const now = Date.now();
-      await tursoExecuteServer(
+      await executeTursoReadWithSchema(
         [
           {
             sql: "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES ('app_apk', ?, ?)",
             args: [JSON.stringify(appApk), now],
           },
         ],
-        env
+        env,
+        true
       );
       return { status: 200, headers: { 'Content-Type': 'application/json' }, data: { ok: true } };
     }
@@ -415,7 +431,11 @@ export async function handleTursoRequest({
       if (!isSuper) {
         return { status: 403, headers: { 'Content-Type': 'application/json' }, data: { error: 'Super Admin permission required' } };
       }
-      await tursoExecuteServer([{ sql: "DELETE FROM app_settings WHERE key = 'app_apk'" }], env);
+      await executeTursoReadWithSchema(
+        [{ sql: "DELETE FROM app_settings WHERE key = 'app_apk'" }],
+        env,
+        true
+      );
       return { status: 200, headers: { 'Content-Type': 'application/json' }, data: { ok: true } };
     }
 
@@ -435,11 +455,12 @@ export async function handleTursoRequest({
         totalBytes > 50 * 1024 * 1024 ||
         !Number.isInteger(chunkCount) ||
         chunkCount < 1 ||
-        chunkCount > 80
+        chunkCount > 160
       ) {
         return { status: 400, headers: { 'Content-Type': 'application/json' }, data: { error: 'Invalid APK upload metadata' } };
       }
 
+      await ensureApkTables(env);
       await tursoExecuteServer(
         [
           { sql: 'DELETE FROM apk_chunks WHERE apk_id = ?', args: [apkId] },
@@ -470,20 +491,21 @@ export async function handleTursoRequest({
         !apkId ||
         !Number.isInteger(chunkIndex) ||
         chunkIndex < 0 ||
-        chunkIndex >= 80 ||
+        chunkIndex >= 160 ||
         !dataB64 ||
-        dataB64.length > 2.2 * 1024 * 1024
+        dataB64.length > 1.2 * 1024 * 1024
       ) {
         return { status: 400, headers: { 'Content-Type': 'application/json' }, data: { error: 'Invalid APK chunk payload' } };
       }
-      await tursoExecuteServer(
+      await executeTursoReadWithSchema(
         [
           {
             sql: 'INSERT OR REPLACE INTO apk_chunks (apk_id, chunk_index, data_b64) VALUES (?, ?, ?)',
             args: [apkId, chunkIndex, dataB64],
           },
         ],
-        env
+        env,
+        true
       );
       return { status: 200, headers: { 'Content-Type': 'application/json' }, data: { ok: true, chunkIndex } };
     }

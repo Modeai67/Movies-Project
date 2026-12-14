@@ -4,6 +4,7 @@
  */
 
 let schemaEnsured = false;
+let apkSchemaEnsured = false;
 
 function toArg(val) {
   if (val === null || val === undefined) return { type: 'null' };
@@ -142,19 +143,59 @@ export async function ensureTursoServerSchema(env = process.env, forceCheck = fa
     )
   );
   schemaEnsured = true;
+  apkSchemaEnsured = true;
+}
+
+export async function ensureApkTables(env = process.env, forceCheck = false) {
+  if (apkSchemaEnsured && !forceCheck) return;
+  await tursoExecuteServer(
+    [
+      {
+        sql: `CREATE TABLE IF NOT EXISTS app_settings (
+          key TEXT PRIMARY KEY,
+          value_json TEXT,
+          updated_at INTEGER
+        )`,
+      },
+      {
+        sql: `CREATE TABLE IF NOT EXISTS apk_files (
+          id TEXT PRIMARY KEY,
+          file_name TEXT NOT NULL,
+          total_bytes INTEGER DEFAULT 0,
+          chunk_count INTEGER DEFAULT 0,
+          version_name TEXT,
+          created_at INTEGER
+        )`,
+      },
+      {
+        sql: `CREATE TABLE IF NOT EXISTS apk_chunks (
+          apk_id TEXT NOT NULL,
+          chunk_index INTEGER NOT NULL,
+          data_b64 TEXT NOT NULL,
+          PRIMARY KEY (apk_id, chunk_index)
+        )`,
+      },
+    ],
+    env
+  );
+  apkSchemaEnsured = true;
 }
 
 /**
  * Execute read SQL directly on cold starts without blocking on schema DDL roundtrips.
  * Falls back to creating/migrating schema once only if tables/columns do not exist yet.
  */
-export async function executeTursoReadWithSchema(statements, env = process.env) {
+export async function executeTursoReadWithSchema(statements, env = process.env, apkOnly = false) {
   try {
     return await tursoExecuteServer(statements, env);
   } catch (err) {
     const msg = String(err?.message || '').toLowerCase();
     if (msg.includes('no such table') || msg.includes('no such column')) {
-      await ensureTursoServerSchema(env, true);
+      if (apkOnly) {
+        await ensureApkTables(env, true);
+      } else {
+        await ensureTursoServerSchema(env, true);
+      }
       return tursoExecuteServer(statements, env);
     }
     throw err;

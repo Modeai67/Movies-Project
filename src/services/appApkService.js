@@ -101,9 +101,9 @@ function uploadApkToFirebaseStorage(file, versionName = '', onProgress) {
         } catch {
           // ignore
         }
-        reject(new Error('Firebase Storage upload timed out or is not enabled in Firebase Console.'));
+        reject(new Error('Firebase Storage timed out or is not enabled in Firebase Console.'));
       }
-    }, 10000);
+    }, 5000);
 
     task.on(
       'state_changed',
@@ -168,13 +168,13 @@ export async function uploadApkFileSmart(
       if (mode === 'firebase') {
         throw fbErr;
       }
-      const tursoOk = await probeTursoAvailability().catch(() => false);
+      const tursoOk = await probeTursoAvailability(true).catch(() => false);
       if (tursoOk && file.size <= 50 * 1024 * 1024) {
         onProgress?.(2, 'Firebase Storage unavailable — switching to Turso Free Upload...');
         return uploadApkToTurso(file, versionName, onProgress);
       }
       throw new Error(
-        `Firebase Storage failed (${fbErr?.code || fbErr?.message || 'not enabled'}). Enable Storage in Firebase Console (+ deploy storage.rules) or configure Turso on Netlify for <= 50 MB uploads.`
+        `Firebase Storage unavailable (${fbErr?.code || fbErr?.message || 'not enabled'}) and Turso backup proxy not configured for fallback.`
       );
     }
   }

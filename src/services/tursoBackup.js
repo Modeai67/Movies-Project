@@ -20,15 +20,19 @@ export function isTursoConfigured() {
   return Boolean(TURSO_PROXY_URL && tursoAvailable !== false);
 }
 
-export async function probeTursoAvailability() {
+export async function probeTursoAvailability(force = false) {
   if (!TURSO_PROXY_URL) {
     tursoAvailable = false;
     return false;
   }
+  if (force) {
+    tursoAvailable = null;
+    probePromise = null;
+  }
   if (tursoAvailable !== null) return tursoAvailable;
   if (!probePromise) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
+    const timer = setTimeout(() => controller.abort(), 6000);
     probePromise = fetch(`${TURSO_PROXY_URL}?action=health`, {
       signal: controller.signal,
     })
@@ -104,6 +108,13 @@ async function callTursoProxy(
     }
     tursoAvailable = true;
     return await res.json();
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error(
+        `Request timed out for "${action}" (${Math.round(timeoutMs / 1000)}s). Check internet speed and retry.`
+      );
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }
@@ -230,8 +241,23 @@ export async function deleteAppApkFromTurso() {
   return Boolean(res);
 }
 
-const TURSO_APK_CHUNK_BYTES = 750 * 1024;
+const TURSO_APK_CHUNK_BYTES = 350 * 1024;
 const TURSO_DIRECT_DOWNLOAD_MAX_BYTES = Math.floor(4.3 * 1024 * 1024);
+
+async function runWithRetries(fn, retries = 2) {
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+      }
+    }
+  }
+  throw lastErr;
+}
 
 function arrayBufferToBase64(buffer) {
   const bytes = new Uint8Array(buffer);
@@ -254,9 +280,9 @@ function base64ToUint8Array(b64) {
 }
 
 export async function uploadApkToTurso(file, versionName = '', onProgress) {
-  const ready = await probeTursoAvailability();
+  const ready = await probeTursoAvailability(true);
   if (!ready) {
-    throw new Error('Turso proxy (/api/turso) is not configured on server.');
+    throw new Error('Turso server proxy (/api/turso) is not configured or unreachable.');
   }
   if (file.size > 50 * 1024 * 1024) {
     throw new Error('Turso fallback upload supports APKs up to 50 MB. Use Firebase Storage or an external link for larger files.');
@@ -270,16 +296,20 @@ export async function uploadApkToTurso(file, versionName = '', onProgress) {
   const chunkCount = Math.max(1, Math.ceil(file.size / TURSO_APK_CHUNK_BYTES));
 
   onProgress?.(2, 'Initializing Turso APK upload...');
-  const startRes = await callTursoProxy(
-    'uploadApkStart',
-    {
-      id: apkId,
-      fileName: safeName,
-      totalBytes: file.size,
-      chunkCount,
-      versionName: String(versionName || '').slice(0, 40),
-    },
-    { requireAuth: true, timeoutMs: 15000 }
+  const startRes = await runWithRetries(
+    () =>
+      callTursoProxy(
+        'uploadApkStart',
+        {
+          id: apkId,
+          fileName: safeName,
+          totalBytes: file.size,
+          chunkCount,
+          versionName: String(versionName || '').slice(0, 40),
+        },
+        { requireAuth: true, timeoutMs: 25000 }
+      ),
+    1
   );
   if (!startRes?.ok) {
     throw new Error('Could not initialize APK upload in Turso.');
@@ -290,10 +320,14 @@ export async function uploadApkToTurso(file, versionName = '', onProgress) {
     const end = Math.min(start + TURSO_APK_CHUNK_BYTES, file.size);
     const buf = await file.slice(start, end).arrayBuffer();
     const dataB64 = arrayBufferToBase64(buf);
-    const chunkRes = await callTursoProxy(
-      'uploadApkChunk',
-      { id: apkId, chunkIndex: idx, dataB64 },
-      { requireAuth: true, timeoutMs: 25000 }
+    const chunkRes = await runWithRetries(
+      () =>
+        callTursoProxy(
+          'uploadApkChunk',
+          { id: apkId, chunkIndex: idx, dataB64 },
+          { requireAuth: true, timeoutMs: 30000 }
+        ),
+      2
     );
     if (!chunkRes?.ok) {
       throw new Error(`Failed uploading APK chunk ${idx + 1}/${chunkCount} to Turso.`);
@@ -349,10 +383,14 @@ export async function downloadChunkedApkFromTurso(
   const worker = async () => {
     while (cursor < totalChunks) {
       const idx = cursor++;
-      const res = await callTursoProxy(
-        'fetchApkChunk',
-        { id: targetId, chunkIndex: idx },
-        { method: 'GET', timeoutMs: 25000 }
+      const res = await runWithRetries(
+        () =>
+          callTursoProxy(
+            'fetchApkChunk',
+            { id: targetId, chunkIndex: idx },
+            { method: 'GET', timeoutMs: 25000 }
+          ),
+        2
       );
       if (!res?.dataB64) {
         throw new Error(`Missing APK chunk ${idx + 1}/${totalChunks}.`);
