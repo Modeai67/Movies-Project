@@ -2450,14 +2450,18 @@ export default function AdminPage() {
     setErrorMsg('');
     setStatusMsg('');
     try {
-      const { rtdbOk, tursoOk } = await saveAdsConfigWithFailover({
+      const { rtdbOk, tursoOk, rtdbReason } = await saveAdsConfigWithFailover({
         ...nextConfig,
         updatedBy: user?.email || user?.uid || '',
       });
-      await logAdminAction(actionLabel, detailLabel);
       setAdsConfigDraft(null);
-      const syncVia = !rtdbOk ? 'Turso Failover' : tursoOk ? 'Firebase + Turso' : 'Firebase';
+      const syncVia = !rtdbOk
+        ? `Turso Failover${rtdbReason ? ` — ${rtdbReason}` : ''}`
+        : tursoOk
+          ? 'Firebase + Turso'
+          : 'Firebase';
       setStatusMsg(`${actionLabel}: ${detailLabel} (Live Sync: ${syncVia}).`);
+      void logAdminAction(actionLabel, detailLabel);
     } catch (err) {
       setErrorMsg(err.message || 'Failed to save live Ads configuration.');
     } finally {
@@ -4631,14 +4635,18 @@ export default function AdminPage() {
                   className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
                     currentAdsConfig.enabled && activeResolvedAd
                       ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
-                      : 'bg-slate-500/15 text-slate-300 border-white/15'
+                      : currentAdsConfig.enabled
+                        ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                        : 'bg-slate-500/15 text-slate-300 border-white/15'
                   }`}
                 >
                   {currentAdsConfig.enabled && activeResolvedAd
                     ? activeResolvedAd.isFallback
                       ? 'LIVE (BACKUP FAILOVER)'
                       : 'LIVE NOW'
-                    : 'ADS PAUSED'}
+                    : currentAdsConfig.enabled
+                      ? 'WAITING FOR AD ACCOUNT'
+                      : 'ADS PAUSED'}
                 </span>
               </div>
               <p className="text-xs text-slate-400">
@@ -4651,6 +4659,8 @@ export default function AdminPage() {
                     ({activeResolvedAd.slot.network.toUpperCase()}) near download server links.
                     Switch accounts below anytime in 1 click without redeploying.
                   </>
+                ) : currentAdsConfig.enabled ? (
+                  'Master toggle is ON, but no active ad account is configured yet. Add a Monetag or Adsterra account below to start showing ads.'
                 ) : (
                   'Add a Monetag or Adsterra Direct Link / Script / Banner account and set it Active Live.'
                 )}

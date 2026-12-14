@@ -241,10 +241,13 @@ export async function deleteAppApkFromTurso() {
   return Boolean(res);
 }
 
-export async function fetchAdsConfigFromTurso() {
+export async function fetchAdsConfigFromTurso({ forceFresh = false } = {}) {
   if (!isTursoConfigured()) return null;
   try {
-    const data = await callTursoProxy('fetchAdsConfig', { _t: Date.now() }, { method: 'GET' });
+    const cacheParam = forceFresh
+      ? { _t: Date.now() }
+      : { _v: Math.floor(Date.now() / 15000) };
+    const data = await callTursoProxy('fetchAdsConfig', cacheParam, { method: 'GET' });
     return data?.adsConfig || null;
   } catch {
     return null;

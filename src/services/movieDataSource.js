@@ -15,6 +15,10 @@ export function markRtdbDegraded() {
   rtdbFailureUntil = Date.now() + 60 * 1000;
 }
 
+export function clearRtdbDegraded() {
+  rtdbFailureUntil = 0;
+}
+
 /**
  * Race Local IndexedDB Cache, Firebase RTDB, and Turso database in parallel:
  * - Instant initial render from local cache (~15ms) when `cacheKey` is supplied.
