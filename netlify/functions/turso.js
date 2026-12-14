@@ -19,6 +19,8 @@ export async function handler(event) {
     query: event.queryStringParameters || {},
     body,
     authHeader: event.headers?.authorization || event.headers?.Authorization || '',
+    appCheckHeader:
+      event.headers?.['x-firebase-appcheck'] || event.headers?.['X-Firebase-AppCheck'] || '',
     env: process.env,
   });
 

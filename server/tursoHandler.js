@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   buildMovieUpsertStmt,
   ensureApkTables,
@@ -18,6 +19,10 @@ const ANALYTICS_COLS = {
 const OWNER_EMAIL = 'myvideo9939@gmail.com';
 const ADMIN_AUTH_CACHE_TTL_MS = 60 * 1000;
 const adminAuthCache = new Map();
+const GOOGLE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+let cachedGoogleCerts = null;
+let cachedGoogleCertsExpiresAt = 0;
 
 async function fetchWithShortTimeout(url, options = {}, timeoutMs = 3500) {
   const controller = new AbortController();
@@ -31,36 +36,184 @@ async function fetchWithShortTimeout(url, options = {}, timeoutMs = 3500) {
   }
 }
 
-async function verifyFirebaseAdmin(authHeader, env = process.env) {
-  const token = String(authHeader || '').replace(/^Bearer\s+/i, '').trim();
-  const apiKey = env.VITE_FIREBASE_API_KEY || '';
-  const dbUrl = String(env.VITE_FIREBASE_DATABASE_URL || '').replace(/\/$/, '');
-  if (!token || !apiKey) return null;
+function inferProjectIdFromDbUrl(dbUrl = '') {
+  const match = String(dbUrl || '').match(/^https?:\/\/([a-z0-9-]+?)-default-rtdb\./i);
+  return match?.[1] || '';
+}
 
-  const cached = adminAuthCache.get(token);
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.value;
+function decodeBase64UrlJson(segment = '') {
+  try {
+    const raw = Buffer.from(String(segment || ''), 'base64url').toString('utf8');
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+async function getGooglePublicCerts(forceRefresh = false) {
+  if (!forceRefresh && cachedGoogleCerts && Date.now() < cachedGoogleCertsExpiresAt) {
+    return cachedGoogleCerts;
+  }
+  const res = await fetchWithShortTimeout(GOOGLE_CERTS_URL, {}, 3500);
+  if (!res || !res.ok) return null;
+  const certs = await res.json().catch(() => null);
+  if (!certs || typeof certs !== 'object') return null;
+
+  const cc = res.headers.get('cache-control') || '';
+  const maxAgeMatch = cc.match(/max-age=(\d+)/i);
+  const ttlMs = Math.max(60, Math.min(86400, Number(maxAgeMatch?.[1] || 3600))) * 1000;
+  cachedGoogleCerts = certs;
+  cachedGoogleCertsExpiresAt = Date.now() + ttlMs;
+  return certs;
+}
+
+async function verifyIdTokenWithGoogleCerts(token, projectId) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    return { ok: false, reason: 'Malformed token' };
+  }
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = decodeBase64UrlJson(headerB64);
+  const claims = decodeBase64UrlJson(payloadB64);
+  if (!header || !claims || header.alg !== 'RS256' || typeof header.kid !== 'string') {
+    return { ok: false, reason: 'Invalid token header' };
   }
 
+  let certs = await getGooglePublicCerts(false);
+  let certPem = certs?.[header.kid];
+  if (!certPem) {
+    certs = await getGooglePublicCerts(true);
+    certPem = certs?.[header.kid];
+  }
+  if (!certPem) {
+    return { ok: false, reason: 'Public signing key unavailable', retryWithApiKey: true };
+  }
+
+  let validSig = false;
+  try {
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${headerB64}.${payloadB64}`);
+    verifier.end();
+    validSig = verifier.verify(certPem, Buffer.from(sigB64, 'base64url'));
+  } catch {
+    validSig = false;
+  }
+  if (!validSig) {
+    return { ok: false, reason: 'Invalid token signature' };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expSec = Number(claims.exp || 0);
+  if (!expSec || expSec <= nowSec - 60) {
+    return { ok: false, reason: 'Session token expired' };
+  }
+  if (Number(claims.iat || 0) > nowSec + 300) {
+    return { ok: false, reason: 'Token issued in the future' };
+  }
+  if (claims.aud !== projectId || claims.iss !== `https://securetoken.google.com/${projectId}`) {
+    return { ok: false, reason: 'Firebase project mismatch', retryWithApiKey: true };
+  }
+  if (typeof claims.sub !== 'string' || !claims.sub || claims.sub.length > 128) {
+    return { ok: false, reason: 'Missing token subject' };
+  }
+
+  return {
+    ok: true,
+    authUser: {
+      localId: claims.sub,
+      email: String(claims.email || ''),
+      emailVerified: claims.email_verified === true,
+    },
+    expMs: expSec * 1000,
+  };
+}
+
+async function verifyIdTokenWithApiKey(token, apiKey, env = process.env) {
+  if (!apiKey) {
+    return { ok: false, reason: 'Missing Firebase API key on server' };
+  }
+  const siteUrl = String(env.URL || env.DEPLOY_PRIME_URL || '').trim().replace(/\/$/, '');
   const lookupRes = await fetchWithShortTimeout(
     `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(siteUrl ? { Referer: `${siteUrl}/` } : {}),
+      },
       body: JSON.stringify({ idToken: token }),
     },
     3500
   );
-  if (!lookupRes || !lookupRes.ok) return null;
-
+  if (!lookupRes) {
+    return { ok: false, reason: 'Firebase Auth lookup timed out' };
+  }
+  if (!lookupRes.ok) {
+    return { ok: false, reason: `Firebase Auth lookup HTTP ${lookupRes.status}` };
+  }
   const lookupData = await lookupRes.json().catch(() => null);
   const authUser = lookupData?.users?.[0];
-  const uid = authUser?.localId;
-  if (!uid) return null;
+  if (!authUser?.localId) {
+    return { ok: false, reason: 'Firebase user not found for token' };
+  }
+  return { ok: true, authUser };
+}
 
+async function verifyFirebaseAdminDetailed(authHeader, env = process.env, appCheckHeader = '') {
+  const token = String(authHeader || '').replace(/^Bearer\s+/i, '').trim();
+  if (!token) {
+    return { ok: false, status: 401, error: 'Missing admin authorization token' };
+  }
+
+  const apiKey = String(env.VITE_FIREBASE_API_KEY || env.FIREBASE_API_KEY || '').trim();
+  const dbUrl = String(env.VITE_FIREBASE_DATABASE_URL || env.FIREBASE_DATABASE_URL || '')
+    .trim()
+    .replace(/\/$/, '');
+  const explicitProjectId = String(
+    env.VITE_FIREBASE_PROJECT_ID || env.FIREBASE_PROJECT_ID || ''
+  ).trim();
+  const projectId = explicitProjectId || inferProjectIdFromDbUrl(dbUrl);
+
+  if (!projectId && !apiKey) {
+    return {
+      ok: false,
+      status: 403,
+      error:
+        'Server missing Firebase configuration (add VITE_FIREBASE_PROJECT_ID / VITE_FIREBASE_API_KEY in Functions env)',
+    };
+  }
+
+  const cacheKey = `${token}:${projectId}:${apiKey}`;
+  const cached = adminAuthCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { ok: true, ...cached.value };
+  }
+
+  let tokenCheck = null;
+  if (projectId) {
+    tokenCheck = await verifyIdTokenWithGoogleCerts(token, projectId);
+    if (!tokenCheck.ok && tokenCheck.retryWithApiKey && apiKey) {
+      tokenCheck = await verifyIdTokenWithApiKey(token, apiKey, env);
+    } else if (!tokenCheck.ok && tokenCheck.reason === 'Firebase project mismatch' && !explicitProjectId && apiKey) {
+      tokenCheck = await verifyIdTokenWithApiKey(token, apiKey, env);
+    }
+  } else {
+    tokenCheck = await verifyIdTokenWithApiKey(token, apiKey, env);
+  }
+
+  if (!tokenCheck?.ok || !tokenCheck.authUser?.localId) {
+    return {
+      ok: false,
+      status: 403,
+      error: `Active Admin session invalid (${tokenCheck?.reason || 'verification failed'})`,
+    };
+  }
+
+  const { authUser, expMs } = tokenCheck;
+  const uid = authUser.localId;
   let resolvedCtx = null;
 
-  // Check verified owner email immediately so RTDB slowness never delays owner APK uploads
+  // Check verified owner email immediately so RTDB slowness never delays owner admin actions
   if (
     authUser?.email?.toLowerCase() === OWNER_EMAIL &&
     authUser?.emailVerified === true
@@ -71,29 +224,57 @@ async function verifyFirebaseAdmin(authHeader, env = process.env) {
     };
   }
 
-  if (!resolvedCtx && dbUrl) {
+  if (!resolvedCtx) {
+    if (!dbUrl) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Server missing VITE_FIREBASE_DATABASE_URL to verify admin role',
+      };
+    }
+    const rtdbHeaders = appCheckHeader ? { 'X-Firebase-AppCheck': String(appCheckHeader).trim() } : {};
     const adminRes = await fetchWithShortTimeout(
       `${dbUrl}/admins/${encodeURIComponent(uid)}.json?auth=${encodeURIComponent(token)}`,
-      {},
-      3000
+      { headers: rtdbHeaders },
+      3500
     );
-    if (adminRes && adminRes.ok) {
-      const adminProfile = await adminRes.json().catch(() => null);
-      if (adminProfile?.active) resolvedCtx = { uid, adminProfile };
-      else return null;
+    if (!adminRes) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Active Admin authentication check timed out contacting Firebase RTDB',
+      };
+    }
+    if (!adminRes.ok) {
+      return {
+        ok: false,
+        status: 403,
+        error: `Active Admin authentication rejected by Firebase RTDB (HTTP ${adminRes.status})`,
+      };
+    }
+    const adminProfile = await adminRes.json().catch(() => null);
+    if (adminProfile?.active) {
+      resolvedCtx = { uid, adminProfile };
+    } else {
+      return { ok: false, status: 403, error: 'Active Admin authentication required' };
     }
   }
 
-  if (resolvedCtx) {
-    if (adminAuthCache.size >= 200) {
-      adminAuthCache.clear();
-    }
-    adminAuthCache.set(token, {
-      value: resolvedCtx,
-      expiresAt: Date.now() + ADMIN_AUTH_CACHE_TTL_MS,
-    });
+  if (adminAuthCache.size >= 200) {
+    adminAuthCache.clear();
   }
-  return resolvedCtx;
+  const ttlCap = expMs ? Math.min(Date.now() + ADMIN_AUTH_CACHE_TTL_MS, expMs) : Date.now() + ADMIN_AUTH_CACHE_TTL_MS;
+  adminAuthCache.set(cacheKey, {
+    value: resolvedCtx,
+    expiresAt: ttlCap,
+  });
+
+  return { ok: true, ...resolvedCtx };
+}
+
+async function verifyFirebaseAdmin(authHeader, env = process.env, appCheckHeader = '') {
+  const res = await verifyFirebaseAdminDetailed(authHeader, env, appCheckHeader);
+  return res.ok ? { uid: res.uid, adminProfile: res.adminProfile } : null;
 }
 
 function canAdminAccessCategory(adminProfile, category) {
@@ -111,6 +292,7 @@ export async function handleTursoRequest({
   query = {},
   body = {},
   authHeader = '',
+  appCheckHeader = '',
   env = process.env,
 }) {
   const { isConfigured } = getTursoServerConfig(env);
@@ -138,7 +320,7 @@ export async function handleTursoRequest({
       const includeDrafts = payload.includeDrafts === '1' || payload.includeDrafts === true;
       let allowDrafts = false;
       if (includeDrafts && authHeader) {
-        const adminCtx = await verifyFirebaseAdmin(authHeader, env);
+        const adminCtx = await verifyFirebaseAdmin(authHeader, env, appCheckHeader);
         allowDrafts = Boolean(adminCtx);
       }
 
@@ -179,7 +361,7 @@ export async function handleTursoRequest({
     }
 
     if (action === 'fetchAnalytics') {
-      const adminCtx = await verifyFirebaseAdmin(authHeader, env);
+      const adminCtx = await verifyFirebaseAdmin(authHeader, env, appCheckHeader);
       if (
         !adminCtx ||
         (adminCtx.adminProfile.role !== 'super_admin' &&
@@ -375,11 +557,11 @@ export async function handleTursoRequest({
     }
 
     // Mutations require active Firebase Admin verification
-    const adminCtx = await verifyFirebaseAdmin(authHeader, env);
-    if (!adminCtx) {
-      return { status: 403, headers: { 'Content-Type': 'application/json' }, data: { error: 'Active Admin authentication required' } };
+    const adminAuth = await verifyFirebaseAdminDetailed(authHeader, env, appCheckHeader);
+    if (!adminAuth.ok) {
+      return { status: adminAuth.status, headers: { 'Content-Type': 'application/json' }, data: { error: adminAuth.error } };
     }
-    const { adminProfile } = adminCtx;
+    const { adminProfile } = adminAuth;
     const isSuper = adminProfile.role === 'super_admin';
 
     if (action === 'syncMovie') {
