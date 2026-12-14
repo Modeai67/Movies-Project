@@ -2,7 +2,11 @@ import { useEffect, useState } from 'react';
 import { onValue, ref, set } from 'firebase/database';
 import { rtdb } from '../firebase';
 import { sanitizeHttpUrl, sanitizeText } from '../utils/security';
-import { isRtdbHealthyNow, markRtdbDegraded } from './movieDataSource';
+import {
+  clearRtdbDegraded,
+  isRtdbHealthyNow,
+  markRtdbDegraded,
+} from './movieDataSource';
 import {
   fetchAdsConfigFromTurso,
   probeTursoAvailability,
@@ -223,54 +227,125 @@ function broadcastAdsState(nextVal) {
   }
 }
 
-function startAdsSync() {
-  let rtdbDelivered = false;
+function applyNewestAdsState(candidate, { allowEmptyReset = false } = {}) {
+  const norm = normalizeAdsConfig(candidate);
+  const curTs = Number(sharedAdsState?.updatedAt || 0);
+  const nextTs = Number(norm.updatedAt || 0);
 
-  const pullFromTurso = () =>
-    fetchAdsConfigFromTurso()
+  if (curTs > 0 && nextTs > 0 && nextTs < curTs) {
+    return false;
+  }
+  if (!allowEmptyReset && curTs > 0 && nextTs === 0) {
+    return false;
+  }
+  broadcastAdsState(norm);
+  return true;
+}
+
+function formatRtdbFailureReason(err) {
+  const msg = String(err?.message || err?.code || '');
+  if (/permission_denied|permission denied/i.test(msg)) {
+    return 'Firebase RTDB permission denied (check database.rules.json or App Check)';
+  }
+  if (/timeout/i.test(msg)) {
+    return 'Firebase RTDB timed out';
+  }
+  return msg || 'Firebase RTDB unavailable';
+}
+
+function withTimeout(promise, ms, timeoutMessage) {
+  let timerId = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timerId = setTimeout(() => reject(new Error(timeoutMessage)), ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timerId) clearTimeout(timerId);
+  });
+}
+
+function startAdsSync() {
+  const pullFromTurso = (forceFresh = false) =>
+    fetchAdsConfigFromTurso({ forceFresh })
       .then((remote) => {
         if (remote) {
-          const norm = normalizeAdsConfig(remote);
-          if (!rtdbDelivered || norm.updatedAt > (sharedAdsState?.updatedAt || 0)) {
-            broadcastAdsState(norm);
-          }
+          applyNewestAdsState(remote);
         }
       })
       .catch(() => {});
 
-  pullFromTurso();
+  const ensureFailoverPolling = () => {
+    if (adsFailoverPollTimer) return;
+    adsFailoverPollTimer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      pullFromTurso(true);
+    }, 15000);
+  };
+
+  pullFromTurso(!isRtdbHealthyNow());
 
   if (isRtdbHealthyNow()) {
     unsubAdsRtdb = onValue(
       ref(rtdb, 'settings/ads'),
       (snap) => {
-        rtdbDelivered = true;
-        if (adsFailoverPollTimer) {
-          clearInterval(adsFailoverPollTimer);
-          adsFailoverPollTimer = null;
-        }
         const val = snap.val();
         if (val) {
-          broadcastAdsState(normalizeAdsConfig(val));
+          const norm = normalizeAdsConfig(val);
+          const curTs = Number(sharedAdsState?.updatedAt || 0);
+          if (curTs > 0 && norm.updatedAt < curTs) {
+            // Firebase snapshot is older than Turso Failover state — keep polling Turso
+            ensureFailoverPolling();
+            return;
+          }
+          clearRtdbDegraded();
+          if (adsFailoverPollTimer) {
+            clearInterval(adsFailoverPollTimer);
+            adsFailoverPollTimer = null;
+          }
+          applyNewestAdsState(norm);
         } else {
-          fetchAdsConfigFromTurso()
+          fetchAdsConfigFromTurso({ forceFresh: true })
             .then((tursoVal) => {
-              broadcastAdsState(tursoVal ? normalizeAdsConfig(tursoVal) : createEmptyAdsConfig());
+              if (tursoVal) {
+                applyNewestAdsState(tursoVal);
+                ensureFailoverPolling();
+              } else if (!sharedAdsState?.updatedAt) {
+                broadcastAdsState(createEmptyAdsConfig());
+              }
             })
-            .catch(() => broadcastAdsState(createEmptyAdsConfig()));
+            .catch(() => {});
         }
       },
       () => {
         markRtdbDegraded();
-        pullFromTurso();
-        if (!adsFailoverPollTimer) {
-          adsFailoverPollTimer = setInterval(pullFromTurso, 12000);
-        }
+        pullFromTurso(true);
+        ensureFailoverPolling();
       }
     );
-  } else if (!adsFailoverPollTimer) {
-    adsFailoverPollTimer = setInterval(pullFromTurso, 12000);
+  } else {
+    ensureFailoverPolling();
   }
+}
+
+let visibilitySyncHandler = null;
+
+function attachVisibilitySync() {
+  if (typeof document === 'undefined' || visibilitySyncHandler) return;
+  visibilitySyncHandler = () => {
+    if (document.visibilityState === 'visible') {
+      fetchAdsConfigFromTurso({ forceFresh: !isRtdbHealthyNow() })
+        .then((remote) => {
+          if (remote) applyNewestAdsState(remote);
+        })
+        .catch(() => {});
+    }
+  };
+  document.addEventListener('visibilitychange', visibilitySyncHandler);
+}
+
+function detachVisibilitySync() {
+  if (typeof document === 'undefined' || !visibilitySyncHandler) return;
+  document.removeEventListener('visibilitychange', visibilitySyncHandler);
+  visibilitySyncHandler = null;
 }
 
 export function subscribeAdsConfig(onData) {
@@ -279,12 +354,14 @@ export function subscribeAdsConfig(onData) {
   activeAdsListeners++;
   if (activeAdsListeners === 1) {
     startAdsSync();
+    attachVisibilitySync();
   }
 
   return () => {
     adsSubscribers.delete(onData);
     activeAdsListeners = Math.max(0, activeAdsListeners - 1);
     if (activeAdsListeners === 0) {
+      detachVisibilitySync();
       if (unsubAdsRtdb) {
         unsubAdsRtdb();
         unsubAdsRtdb = null;
@@ -312,30 +389,44 @@ export function useAdsConfig() {
 export async function saveAdsConfigWithFailover(rawConfig) {
   const normalized = normalizeAdsConfig({
     ...rawConfig,
-    updatedAt: Date.now(),
+    updatedAt: Math.max(Date.now(), Number(sharedAdsState?.updatedAt || 0) + 1),
   });
 
   let rtdbOk = false;
   let lastError = null;
-  if (isRtdbHealthyNow()) {
+  let rtdbReason = rtdb ? '' : 'Firebase RTDB not configured';
+
+  const rtdbTask = (async () => {
+    if (!rtdb) return;
     try {
-      await set(ref(rtdb, 'settings/ads'), normalized);
+      const timeoutMs = isRtdbHealthyNow() ? 4500 : 1800;
+      await withTimeout(
+        set(ref(rtdb, 'settings/ads'), normalized),
+        timeoutMs,
+        'Firebase RTDB write timed out'
+      );
+      clearRtdbDegraded();
       rtdbOk = true;
     } catch (err) {
       markRtdbDegraded();
       lastError = err;
+      rtdbReason = formatRtdbFailureReason(err);
     }
-  }
+  })();
 
-  const tursoReady = await probeTursoAvailability().catch(() => false);
-  const tursoOk = tursoReady
-    ? await saveAdsConfigToTurso(normalized).catch(() => false)
-    : false;
+  const tursoTask = (async () => {
+    const tursoReady = await probeTursoAvailability().catch(() => false);
+    if (!tursoReady) return false;
+    return saveAdsConfigToTurso(normalized).catch(() => false);
+  })();
+
+  const [, tursoOk] = await Promise.all([rtdbTask, tursoTask]);
 
   if (!rtdbOk && !tursoOk) {
     throw lastError || new Error('Failed to save Ads configuration to Firebase and Turso.');
   }
 
   broadcastAdsState(normalized);
-  return { rtdbOk, tursoOk, saved: normalized };
+  return { rtdbOk, tursoOk, rtdbReason, saved: normalized };
 }
+
