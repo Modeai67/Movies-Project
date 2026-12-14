@@ -6,6 +6,8 @@ export default async function handler(req, res) {
     query: req.query || {},
     body: req.body || {},
     authHeader: req.headers?.authorization || '',
+    appCheckHeader:
+      req.headers?.['x-firebase-appcheck'] || req.headers?.['X-Firebase-AppCheck'] || '',
     env: process.env,
   });
 

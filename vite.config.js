@@ -36,6 +36,8 @@ function localApiDevPlugin() {
             query,
             body,
             authHeader: req.headers?.authorization || '',
+            appCheckHeader:
+              req.headers?.['x-firebase-appcheck'] || req.headers?.['X-Firebase-AppCheck'] || '',
             env: devEnv,
           });
           res.statusCode = result.status || 200;

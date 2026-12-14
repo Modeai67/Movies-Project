@@ -1,4 +1,5 @@
-import { auth } from '../firebase';
+import { getToken } from 'firebase/app-check';
+import { appCheck, auth } from '../firebase';
 import { sanitizeHttpUrl } from '../utils/security';
 
 /**
@@ -57,18 +58,40 @@ export async function probeTursoAvailability(force = false) {
   return probePromise;
 }
 
+async function getAppCheckTokenSafe() {
+  if (!appCheck) return '';
+  let timerId = null;
+  try {
+    const timeoutPromise = new Promise((resolve) => {
+      timerId = setTimeout(() => resolve(''), 1500);
+    });
+    const tokenPromise = getToken(appCheck, false)
+      .then((res) => res?.token || '')
+      .catch(() => '');
+    return await Promise.race([tokenPromise, timeoutPromise]);
+  } catch {
+    return '';
+  } finally {
+    if (timerId) clearTimeout(timerId);
+  }
+}
+
 async function callTursoProxy(
   action,
   payload = {},
-  { requireAuth = false, method = 'POST', timeoutMs = 7000 } = {}
+  { requireAuth = false, method = 'POST', timeoutMs = 7000, _retriedAuth = false } = {}
 ) {
   if (!TURSO_PROXY_URL || tursoAvailable === false) return null;
 
   const headers = {};
   const currentUser = auth?.currentUser || null;
   if (currentUser) {
-    const idToken = await currentUser.getIdToken();
+    const idToken = await currentUser.getIdToken(_retriedAuth);
     headers.Authorization = `Bearer ${idToken}`;
+    const acToken = await getAppCheckTokenSafe();
+    if (acToken) {
+      headers['X-Firebase-AppCheck'] = acToken;
+    }
   } else if (requireAuth) {
     throw new Error('Authentication required for admin database sync.');
   }
@@ -101,6 +124,14 @@ async function callTursoProxy(
     if (res.status === 503) {
       tursoAvailable = false;
       return null;
+    }
+    if (!_retriedAuth && currentUser && (res.status === 401 || res.status === 403)) {
+      return callTursoProxy(action, payload, {
+        requireAuth,
+        method,
+        timeoutMs,
+        _retriedAuth: true,
+      });
     }
     if (!res.ok) {
       const msg = await res.text().catch(() => '');
