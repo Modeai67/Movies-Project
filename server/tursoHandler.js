@@ -214,27 +214,35 @@ export async function handleTursoRequest({
       };
     }
 
-    if (action === 'fetchAppApk') {
+    if (action === 'fetchAppApk' || action === 'fetchAdsConfig') {
+      const settingKey = action === 'fetchAdsConfig' ? 'ads_config' : 'app_apk';
       const data = await executeTursoReadWithSchema(
-        [{ sql: "SELECT value_json FROM app_settings WHERE key = 'app_apk' LIMIT 1" }],
-        env
+        [{ sql: 'SELECT value_json FROM app_settings WHERE key = ? LIMIT 1', args: [settingKey] }],
+        env,
+        true
       );
       const result = data?.results?.[0]?.response?.result;
-      let appApk = null;
+      let parsedVal = null;
       if (result?.rows?.length) {
         const obj = parseTursoRowObject(result.cols, result.rows[0]);
         if (obj.value_json) {
           try {
-            appApk = JSON.parse(obj.value_json);
+            parsedVal = JSON.parse(obj.value_json);
           } catch {
-            appApk = null;
+            parsedVal = null;
           }
         }
       }
       return {
         status: 200,
-        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=30, s-maxage=120' },
-        data: { appApk },
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control':
+            action === 'fetchAdsConfig'
+              ? 'public, max-age=15, s-maxage=30'
+              : 'public, max-age=30, s-maxage=120',
+        },
+        data: action === 'fetchAdsConfig' ? { adsConfig: parsedVal } : { appApk: parsedVal },
       };
     }
 
@@ -433,6 +441,27 @@ export async function handleTursoRequest({
       }
       await executeTursoReadWithSchema(
         [{ sql: "DELETE FROM app_settings WHERE key = 'app_apk'" }],
+        env,
+        true
+      );
+      return { status: 200, headers: { 'Content-Type': 'application/json' }, data: { ok: true } };
+    }
+
+    if (action === 'saveAdsConfig') {
+      if (!isSuper) {
+        return { status: 403, headers: { 'Content-Type': 'application/json' }, data: { error: 'Super Admin permission required' } };
+      }
+      const adsConfig = payload.adsConfig;
+      if (!adsConfig || typeof adsConfig !== 'object' || !Array.isArray(adsConfig.slots)) {
+        return { status: 400, headers: { 'Content-Type': 'application/json' }, data: { error: 'Invalid ads configuration' } };
+      }
+      await executeTursoReadWithSchema(
+        [
+          {
+            sql: "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES ('ads_config', ?, ?)",
+            args: [JSON.stringify(adsConfig), Date.now()],
+          },
+        ],
         env,
         true
       );

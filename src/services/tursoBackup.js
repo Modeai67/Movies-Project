@@ -241,6 +241,22 @@ export async function deleteAppApkFromTurso() {
   return Boolean(res);
 }
 
+export async function fetchAdsConfigFromTurso() {
+  if (!isTursoConfigured()) return null;
+  try {
+    const data = await callTursoProxy('fetchAdsConfig', { _t: Date.now() }, { method: 'GET' });
+    return data?.adsConfig || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveAdsConfigToTurso(adsConfig) {
+  if (!isTursoConfigured() || !adsConfig) return false;
+  const res = await callTursoProxy('saveAdsConfig', { adsConfig }, { requireAuth: true });
+  return Boolean(res);
+}
+
 const TURSO_APK_CHUNK_BYTES = 350 * 1024;
 const TURSO_DIRECT_DOWNLOAD_MAX_BYTES = Math.floor(4.3 * 1024 * 1024);
 

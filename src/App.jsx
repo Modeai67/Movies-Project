@@ -1,5 +1,6 @@
 import { Component, Suspense, lazy, useEffect } from 'react';
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import AdScriptInjector from './components/AdScriptInjector';
 import Navbar from './components/Navbar';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import HomePage from './pages/HomePage';
@@ -94,6 +95,7 @@ export default function App() {
       <BrowserRouter>
         <AuthProvider>
           <AnalyticsRouteTracker />
+          <AdScriptInjector />
           <div className="min-h-screen flex flex-col bg-[#0b0d13] text-slate-100">
             <Navbar />
             <main className="flex-1">

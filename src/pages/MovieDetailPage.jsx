@@ -26,9 +26,16 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import DownloadAdInterstitialModal from '../components/DownloadAdInterstitialModal';
 import { DetailSkeleton } from '../components/Skeletons';
 import { useAuth } from '../context/AuthContext';
 import { rtdb } from '../firebase';
+import {
+  markDownloadAdTriggered,
+  resolveActiveAdSlot,
+  shouldTriggerDownloadAd,
+  useAdsConfig,
+} from '../services/adsService';
 import { trackMovieDownload, trackMovieView } from '../services/analyticsTracker';
 import { subscribeFastestMovieById } from '../services/movieDataSource';
 import { resolveOnlineMovieMeta } from '../services/ratingEnricher';
@@ -77,6 +84,12 @@ export default function MovieDetailPage() {
   const [lastCommentAt, setLastCommentAt] = useState(0);
   const [mirrorHealthState, setMirrorHealthState] = useState({ key: '', map: {} });
   const recordedTasteIdRef = useRef('');
+  const adsConfig = useAdsConfig();
+  const activeAdSlot = useMemo(
+    () => resolveActiveAdSlot(adsConfig)?.slot || null,
+    [adsConfig]
+  );
+  const [pendingDownload, setPendingDownload] = useState(null);
 
   useEffect(() => {
     if (!movie?.id || !Array.isArray(movie.downloads) || movie.downloads.length === 0) {
@@ -747,6 +760,60 @@ export default function MovieDetailPage() {
                 </span>
               </div>
             </div>
+
+            {adsConfig.enabled &&
+              adsConfig.showBannerNearDownloads &&
+              activeAdSlot &&
+              (activeAdSlot.bannerUrl || activeAdSlot.directLinkUrl) && (
+                <div className="rounded-2xl bg-[#0e1320] border border-cyan-500/25 p-3 sm:p-4 space-y-2">
+                  <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-slate-400">
+                    <span>
+                      Sponsored Download Partner •{' '}
+                      {activeAdSlot.network === 'adsterra'
+                        ? 'Adsterra'
+                        : activeAdSlot.network === 'monetag'
+                          ? 'Monetag'
+                          : 'Partner'}
+                    </span>
+                    {activeAdSlot.directLinkUrl && (
+                      <a
+                        href={activeAdSlot.directLinkUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-cyan-300 hover:text-cyan-200 font-semibold inline-flex items-center gap-1"
+                      >
+                        Visit Offer <ExternalLink size={11} />
+                      </a>
+                    )}
+                  </div>
+                  {activeAdSlot.bannerUrl ? (
+                    <div className="rounded-xl overflow-hidden bg-black/50 border border-white/10">
+                      <iframe
+                        src={activeAdSlot.bannerUrl}
+                        title="Sponsored Download Banner"
+                        sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+                        className="w-full h-20 sm:h-24 border-0"
+                        loading="lazy"
+                      />
+                    </div>
+                  ) : (
+                    <a
+                      href={activeAdSlot.directLinkUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center justify-between gap-3 rounded-xl bg-gradient-to-r from-cyan-950/60 to-blue-950/50 border border-cyan-500/30 px-4 py-2.5 text-xs sm:text-sm text-cyan-100 hover:border-cyan-400 transition"
+                    >
+                      <span className="font-semibold">
+                        High-Speed Partner Server Available — Support Us with 1 Click
+                      </span>
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-cyan-500 text-slate-950 font-bold text-xs shrink-0">
+                        Open <ExternalLink size={12} />
+                      </span>
+                    </a>
+                  )}
+                </div>
+              )}
+
             <div className="space-y-3">
               {movie.downloads.map((qBlock, idx) => (
                 <div
@@ -804,6 +871,45 @@ export default function MovieDetailPage() {
                               );
                               return;
                             }
+
+                            const adTargetUrl = sanitizeHttpUrl(
+                              activeAdSlot?.directLinkUrl ||
+                                activeAdSlot?.backupDirectLinkUrl ||
+                                ''
+                            );
+                            const canTriggerAd = Boolean(
+                              activeAdSlot &&
+                                (adTargetUrl || activeAdSlot.bannerUrl) &&
+                                shouldTriggerDownloadAd(adsConfig.cooldownSeconds)
+                            );
+
+                            if (canTriggerAd) {
+                              markDownloadAdTriggered();
+                              if (adsConfig.triggerMode === 'direct_pop') {
+                                if (adTargetUrl) {
+                                  window.open(adTargetUrl, '_blank', 'noopener,noreferrer');
+                                }
+                                trackMovieDownload(movie.id, movie.title);
+                                recordMovieInteraction(movie, 'download', user?.uid || 'guest');
+                                return;
+                              }
+
+                              e.preventDefault();
+                              if (
+                                adsConfig.triggerMode === 'interstitial_and_pop' &&
+                                adTargetUrl
+                              ) {
+                                window.open(adTargetUrl, '_blank', 'noopener,noreferrer');
+                              }
+                              setPendingDownload({
+                                url: safeUrl,
+                                label: mirror.label || `Mirror ${mIdx + 1}`,
+                                quality: qBlock.quality,
+                                isInstant,
+                              });
+                              return;
+                            }
+
                             trackMovieDownload(movie.id, movie.title);
                             recordMovieInteraction(movie, 'download', user?.uid || 'guest');
                           }}
@@ -1044,6 +1150,22 @@ export default function MovieDetailPage() {
           </div>
         </section>
       </div>
+
+      {pendingDownload && (
+        <DownloadAdInterstitialModal
+          key={pendingDownload.url}
+          movieTitle={movie.title}
+          pendingDownload={pendingDownload}
+          adSlot={activeAdSlot}
+          countdownSeconds={adsConfig.countdownSeconds}
+          onDownloadStart={() => {
+            trackMovieDownload(movie.id, movie.title);
+            recordMovieInteraction(movie, 'download', user?.uid || 'guest');
+            setPendingDownload(null);
+          }}
+          onClose={() => setPendingDownload(null)}
+        />
+      )}
 
       {lightboxUrl && (
         <div

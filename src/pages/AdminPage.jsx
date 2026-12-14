@@ -25,6 +25,7 @@ import {
   Layers,
   Lock,
   LogOut,
+  Megaphone,
   Plus,
   RotateCcw,
   Search,
@@ -33,6 +34,7 @@ import {
   ShieldCheck,
   Smartphone,
   Star,
+  Zap,
   Trash2,
   Upload,
   UserPlus,
@@ -45,6 +47,17 @@ import { loadCatalogMovies, mergeWithCatalog } from '../data/catalogMovies';
 import { DEFAULT_CATEGORIES, mergeCategories } from '../data/categories';
 import { rtdb } from '../firebase';
 import { getTodayKey } from '../services/analyticsTracker';
+import {
+  AD_NETWORKS,
+  AD_TRIGGER_MODES,
+  isUsableAdSlot,
+  normalizeAdSlot,
+  normalizeAdsConfig,
+  parseAdTagInput,
+  resolveActiveAdSlot,
+  saveAdsConfigWithFailover,
+  useAdsConfig,
+} from '../services/adsService';
 import {
   deleteAppApkWithFailover,
   extractApkMetaFromFilename,
@@ -270,6 +283,38 @@ export default function AdminPage() {
   const updateApkField = (field, value) => {
     setApkForm((prev) => ({ ...(prev || defaultApkForm), [field]: value }));
   };
+
+  // Real-time Ads Manager state (Monetag / Adsterra / Custom)
+  const liveAdsConfig = useAdsConfig();
+  const [adsConfigDraft, setAdsConfigDraft] = useState(null);
+  const currentAdsConfig = useMemo(
+    () => normalizeAdsConfig(adsConfigDraft || liveAdsConfig),
+    [adsConfigDraft, liveAdsConfig],
+  );
+  const updateAdsSettingField = (field, value) => {
+    setAdsConfigDraft((prev) => ({
+      ...(prev || normalizeAdsConfig(liveAdsConfig)),
+      [field]: value,
+    }));
+  };
+  const emptyAdSlotForm = {
+    id: '',
+    label: '',
+    network: 'monetag',
+    active: true,
+    directLinkUrl: '',
+    backupDirectLinkUrl: '',
+    scriptUrl: '',
+    zoneId: '',
+    bannerUrl: '',
+    notes: '',
+  };
+  const [adSlotForm, setAdSlotForm] = useState(emptyAdSlotForm);
+  const [editingAdSlotId, setEditingAdSlotId] = useState('');
+  const activeResolvedAd = useMemo(
+    () => resolveActiveAdSlot(currentAdsConfig),
+    [currentAdsConfig],
+  );
 
   // Sub-admin grant form
   const [newAdminUid, setNewAdminUid] = useState('');
@@ -2399,6 +2444,193 @@ export default function AdminPage() {
     }
   };
 
+  const persistAdsUpdate = async (nextConfig, actionLabel, detailLabel) => {
+    if (!isSuperAdmin) return;
+    setSaving(true);
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const { rtdbOk, tursoOk } = await saveAdsConfigWithFailover({
+        ...nextConfig,
+        updatedBy: user?.email || user?.uid || '',
+      });
+      await logAdminAction(actionLabel, detailLabel);
+      setAdsConfigDraft(null);
+      const syncVia = !rtdbOk ? 'Turso Failover' : tursoOk ? 'Firebase + Turso' : 'Firebase';
+      setStatusMsg(`${actionLabel}: ${detailLabel} (Live Sync: ${syncVia}).`);
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to save live Ads configuration.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveAdsGlobalSettings = async (e) => {
+    e.preventDefault();
+    await persistAdsUpdate(
+      currentAdsConfig,
+      currentAdsConfig.enabled ? 'Updated Live Ads Settings' : 'Paused Global Ads',
+      `${currentAdsConfig.triggerMode}, countdown ${currentAdsConfig.countdownSeconds}s`,
+    );
+  };
+
+  const handleAddOrUpdateAdSlot = async (e) => {
+    e.preventDefault();
+    const isEditing = Boolean(editingAdSlotId);
+    const slotId = isEditing
+      ? editingAdSlotId
+      : `${adSlotForm.network || 'monetag'}_${Date.now().toString(36)}`;
+    const normalizedSlot = normalizeAdSlot(
+      {
+        ...adSlotForm,
+        id: slotId,
+        updatedAt: Date.now(),
+      },
+      currentAdsConfig.slots.length,
+    );
+
+    if (
+      !normalizedSlot ||
+      (!normalizedSlot.directLinkUrl &&
+        !normalizedSlot.backupDirectLinkUrl &&
+        !normalizedSlot.scriptUrl &&
+        !normalizedSlot.bannerUrl)
+    ) {
+      setErrorMsg(
+        'Enter at least one valid HTTPS Direct Link, Script Tag/URL, or Banner URL.',
+      );
+      return;
+    }
+
+    const nextSlots = isEditing
+      ? currentAdsConfig.slots.map((s) => (s.id === editingAdSlotId ? normalizedSlot : s))
+      : [...currentAdsConfig.slots, normalizedSlot];
+
+    let nextActiveId = currentAdsConfig.activeSlotId;
+    let nextFallbackId = currentAdsConfig.fallbackSlotId;
+    let nextEnabled = currentAdsConfig.enabled;
+
+    if (!nextActiveId && normalizedSlot.active) {
+      nextActiveId = normalizedSlot.id;
+      nextEnabled = true;
+    } else if (!nextFallbackId && nextActiveId && nextActiveId !== normalizedSlot.id) {
+      nextFallbackId = normalizedSlot.id;
+    }
+
+    await persistAdsUpdate(
+      {
+        ...currentAdsConfig,
+        enabled: nextEnabled,
+        activeSlotId: nextActiveId,
+        fallbackSlotId: nextFallbackId,
+        slots: nextSlots,
+      },
+      isEditing ? 'Updated Ad Account' : 'Added Ad Account',
+      `${normalizedSlot.label} (${normalizedSlot.network.toUpperCase()})`,
+    );
+
+    setAdSlotForm(emptyAdSlotForm);
+    setEditingAdSlotId('');
+  };
+
+  const handleEditAdSlot = (slot) => {
+    setEditingAdSlotId(slot.id);
+    setAdSlotForm({
+      id: slot.id,
+      label: slot.label || '',
+      network: slot.network || 'monetag',
+      active: slot.active !== false,
+      directLinkUrl: slot.directLinkUrl || '',
+      backupDirectLinkUrl: slot.backupDirectLinkUrl || '',
+      scriptUrl: slot.scriptUrl || '',
+      zoneId: slot.zoneId || '',
+      bannerUrl: slot.bannerUrl || '',
+      notes: slot.notes || '',
+    });
+    setErrorMsg('');
+  };
+
+  const handleSwitchActiveAdSlot = async (slotId) => {
+    const target = currentAdsConfig.slots.find((s) => s.id === slotId);
+    if (!target) return;
+    const nextSlots = currentAdsConfig.slots.map((s) =>
+      s.id === slotId ? { ...s, active: true, updatedAt: Date.now() } : s,
+    );
+    await persistAdsUpdate(
+      {
+        ...currentAdsConfig,
+        enabled: true,
+        activeSlotId: slotId,
+        slots: nextSlots,
+      },
+      'Switched Active Ad Account',
+      `${target.label} (${target.network.toUpperCase()})`,
+    );
+  };
+
+  const handleToggleAdSlotActive = async (slotId) => {
+    const target = currentAdsConfig.slots.find((s) => s.id === slotId);
+    if (!target) return;
+    const nextActive = target.active === false;
+    const nextSlots = currentAdsConfig.slots.map((s) =>
+      s.id === slotId ? { ...s, active: nextActive, updatedAt: Date.now() } : s,
+    );
+
+    let nextActiveId = currentAdsConfig.activeSlotId;
+    if (!nextActive && currentAdsConfig.activeSlotId === slotId) {
+      const backupCandidate =
+        nextSlots.find((s) => s.id === currentAdsConfig.fallbackSlotId && isUsableAdSlot(s)) ||
+        nextSlots.find((s) => s.id !== slotId && isUsableAdSlot(s));
+      if (backupCandidate) {
+        nextActiveId = backupCandidate.id;
+      }
+    }
+
+    await persistAdsUpdate(
+      {
+        ...currentAdsConfig,
+        activeSlotId: nextActiveId,
+        slots: nextSlots,
+      },
+      nextActive ? 'Enabled Ad Account' : 'Paused Ad Account',
+      target.label,
+    );
+  };
+
+  const handleDeleteAdSlot = async (slotId) => {
+    const target = currentAdsConfig.slots.find((s) => s.id === slotId);
+    if (!target) return;
+    if (!window.confirm(`Delete ad account "${target.label}"?`)) return;
+
+    const nextSlots = currentAdsConfig.slots.filter((s) => s.id !== slotId);
+    let nextActiveId = currentAdsConfig.activeSlotId === slotId ? '' : currentAdsConfig.activeSlotId;
+    const nextFallbackId =
+      currentAdsConfig.fallbackSlotId === slotId ? '' : currentAdsConfig.fallbackSlotId;
+
+    if (!nextActiveId && nextSlots.length > 0) {
+      const candidate =
+        nextSlots.find((s) => s.id === nextFallbackId && isUsableAdSlot(s)) ||
+        nextSlots.find(isUsableAdSlot);
+      if (candidate) nextActiveId = candidate.id;
+    }
+
+    if (editingAdSlotId === slotId) {
+      setEditingAdSlotId('');
+      setAdSlotForm(emptyAdSlotForm);
+    }
+
+    await persistAdsUpdate(
+      {
+        ...currentAdsConfig,
+        activeSlotId: nextActiveId,
+        fallbackSlotId: nextFallbackId,
+        slots: nextSlots,
+      },
+      'Removed Ad Account',
+      target.label,
+    );
+  };
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6">
       {/* Top Admin Header */}
@@ -2538,6 +2770,27 @@ export default function AdminPage() {
                 <Smartphone size={15} />
                 Android APK
                 {liveApkConfig?.versionName ? ` (v${liveApkConfig.versionName})` : ''}
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('ads')}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer ${
+                  tab === 'ads'
+                    ? 'bg-amber-500 text-black'
+                    : 'bg-white/10 text-slate-300 hover:bg-white/15'
+                }`}
+              >
+                <Megaphone size={15} />
+                Ads Manager
+                <span
+                  className={`ml-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                    currentAdsConfig.enabled && activeResolvedAd
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                      : 'bg-white/10 text-slate-400'
+                  }`}
+                >
+                  {currentAdsConfig.enabled && activeResolvedAd ? 'LIVE' : 'OFF'}
+                </span>
               </button>
             </>
           )}
@@ -4360,6 +4613,546 @@ export default function AdminPage() {
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {tab === 'ads' && isSuperAdmin && (
+        <div className="space-y-6">
+          {/* Live Ad Status & Quick Kill/Resume Bar */}
+          <div className="rounded-2xl bg-[#131722] border border-amber-500/30 p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <Megaphone size={18} className="text-amber-400" />
+                <h2 className="font-['Outfit',sans-serif] text-lg font-bold text-white">
+                  Real-Time Download &amp; Interstitial Ads Manager
+                </h2>
+                <span
+                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                    currentAdsConfig.enabled && activeResolvedAd
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                      : 'bg-slate-500/15 text-slate-300 border-white/15'
+                  }`}
+                >
+                  {currentAdsConfig.enabled && activeResolvedAd
+                    ? activeResolvedAd.isFallback
+                      ? 'LIVE (BACKUP FAILOVER)'
+                      : 'LIVE NOW'
+                    : 'ADS PAUSED'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400">
+                {activeResolvedAd ? (
+                  <>
+                    Serving{' '}
+                    <span className="text-white font-semibold">
+                      {activeResolvedAd.slot.label}
+                    </span>{' '}
+                    ({activeResolvedAd.slot.network.toUpperCase()}) near download server links.
+                    Switch accounts below anytime in 1 click without redeploying.
+                  </>
+                ) : (
+                  'Add a Monetag or Adsterra Direct Link / Script / Banner account and set it Active Live.'
+                )}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() =>
+                persistAdsUpdate(
+                  {
+                    ...currentAdsConfig,
+                    enabled: !currentAdsConfig.enabled,
+                  },
+                  currentAdsConfig.enabled ? 'Paused Global Ads' : 'Turned Global Ads LIVE',
+                  activeResolvedAd?.slot?.label || 'Master Switch',
+                )
+              }
+              className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold cursor-pointer transition-colors disabled:opacity-50 ${
+                currentAdsConfig.enabled
+                  ? 'bg-red-500/20 hover:bg-red-500/30 border border-red-500/40 text-red-200'
+                  : 'bg-emerald-500 hover:bg-emerald-400 text-black'
+              }`}
+            >
+              <Zap size={14} />
+              {currentAdsConfig.enabled ? 'Pause All Ads' : 'Enable Ads Live'}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+            {/* Left Column: Global Delivery Settings + Add/Edit Account Form */}
+            <div className="space-y-6">
+              <form
+                onSubmit={handleSaveAdsGlobalSettings}
+                className="rounded-2xl bg-[#131722] border border-white/10 p-5 sm:p-6 space-y-4"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-['Outfit',sans-serif] text-base font-bold text-white flex items-center gap-2">
+                    <ShieldCheck size={17} className="text-emerald-400" />
+                    Delivery &amp; Failover Settings
+                  </h3>
+                  {adsConfigDraft && (
+                    <button
+                      type="button"
+                      onClick={() => setAdsConfigDraft(null)}
+                      className="text-xs text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      Reset draft
+                    </button>
+                  )}
+                </div>
+
+                <label className="flex items-center gap-2.5 text-sm text-white font-medium cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={currentAdsConfig.enabled}
+                    onChange={(e) => updateAdsSettingField('enabled', e.target.checked)}
+                    className="w-4 h-4 accent-amber-500"
+                  />
+                  Show ads on movie download pages (Real-Time ON/OFF)
+                </label>
+
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">
+                    Download Click Ad Behavior
+                  </label>
+                  <select
+                    value={currentAdsConfig.triggerMode}
+                    onChange={(e) => updateAdsSettingField('triggerMode', e.target.value)}
+                    className="w-full px-3 py-2.5 rounded-xl bg-[#0b0d13] border border-white/15 text-sm text-white"
+                  >
+                    {AD_TRIGGER_MODES.map((mode) => (
+                      <option key={mode.id} value={mode.id}>
+                        {mode.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">
+                      Interstitial Countdown (0–10s)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={10}
+                      value={currentAdsConfig.countdownSeconds}
+                      onChange={(e) =>
+                        updateAdsSettingField(
+                          'countdownSeconds',
+                          Math.min(10, Math.max(0, Number(e.target.value) || 0)),
+                        )
+                      }
+                      className="w-full px-3 py-2 rounded-xl bg-[#0b0d13] border border-white/15 text-sm text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">
+                      Ad Cooldown per Visitor (sec)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={300}
+                      value={currentAdsConfig.cooldownSeconds}
+                      onChange={(e) =>
+                        updateAdsSettingField(
+                          'cooldownSeconds',
+                          Math.min(300, Math.max(0, Number(e.target.value) || 0)),
+                        )
+                      }
+                      className="w-full px-3 py-2 rounded-xl bg-[#0b0d13] border border-white/15 text-sm text-white"
+                    />
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={currentAdsConfig.showBannerNearDownloads}
+                    onChange={(e) =>
+                      updateAdsSettingField('showBannerNearDownloads', e.target.checked)
+                    }
+                    className="w-4 h-4 accent-amber-500"
+                  />
+                  Show Sponsored Partner / Banner card inside Download Links box
+                </label>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">
+                      Primary Active Account
+                    </label>
+                    <select
+                      value={currentAdsConfig.activeSlotId}
+                      onChange={(e) => updateAdsSettingField('activeSlotId', e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-[#0b0d13] border border-white/15 text-sm text-white"
+                    >
+                      <option value="">-- Auto / None --</option>
+                      {currentAdsConfig.slots.map((slot) => (
+                        <option key={slot.id} value={slot.id}>
+                          {slot.label} ({slot.network.toUpperCase()})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">
+                      Auto-Backup Failover Account
+                    </label>
+                    <select
+                      value={currentAdsConfig.fallbackSlotId}
+                      onChange={(e) => updateAdsSettingField('fallbackSlotId', e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-[#0b0d13] border border-white/15 text-sm text-white"
+                    >
+                      <option value="">-- Auto First Active --</option>
+                      {currentAdsConfig.slots.map((slot) => (
+                        <option key={slot.id} value={slot.id}>
+                          {slot.label} ({slot.network.toUpperCase()})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-sm font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {saving ? 'Syncing Live...' : 'Save Ad Settings Live'}
+                </button>
+              </form>
+
+              {/* Add / Edit Monetag or Adsterra Account */}
+              <form
+                onSubmit={handleAddOrUpdateAdSlot}
+                className="rounded-2xl bg-[#131722] border border-white/10 p-5 sm:p-6 space-y-4"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-['Outfit',sans-serif] text-base font-bold text-white flex items-center gap-2">
+                    <Plus size={17} className="text-amber-400" />
+                    {editingAdSlotId ? 'Edit Ad Account' : 'Add Monetag / Adsterra Account'}
+                  </h3>
+                  {editingAdSlotId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingAdSlotId('');
+                        setAdSlotForm(emptyAdSlotForm);
+                      }}
+                      className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      <X size={13} /> Cancel Edit
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">
+                      Account Name / Label *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={adSlotForm.label}
+                      onChange={(e) =>
+                        setAdSlotForm((prev) => ({ ...prev, label: e.target.value }))
+                      }
+                      placeholder="e.g. Monetag Primary #1"
+                      className="w-full px-3 py-2 rounded-xl bg-[#0b0d13] border border-white/15 text-sm text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Ad Network</label>
+                    <select
+                      value={adSlotForm.network}
+                      onChange={(e) =>
+                        setAdSlotForm((prev) => ({ ...prev, network: e.target.value }))
+                      }
+                      className="w-full px-3 py-2 rounded-xl bg-[#0b0d13] border border-white/15 text-sm text-white"
+                    >
+                      {AD_NETWORKS.map((net) => (
+                        <option key={net.id} value={net.id}>
+                          {net.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">
+                    Direct Link / Smartlink URL (Recommended for Download Clicks &amp; Interstitial)
+                  </label>
+                  <input
+                    type="text"
+                    value={adSlotForm.directLinkUrl}
+                    onChange={(e) =>
+                      setAdSlotForm((prev) => ({ ...prev, directLinkUrl: e.target.value }))
+                    }
+                    placeholder="https://... (Monetag Direct Link or Adsterra Smartlink)"
+                    className="w-full px-3 py-2 rounded-xl bg-[#0b0d13] border border-white/15 text-sm text-white"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">
+                    Backup Direct Link URL (Optional secondary link on same account)
+                  </label>
+                  <input
+                    type="text"
+                    value={adSlotForm.backupDirectLinkUrl}
+                    onChange={(e) =>
+                      setAdSlotForm((prev) => ({
+                        ...prev,
+                        backupDirectLinkUrl: e.target.value,
+                      }))
+                    }
+                    placeholder="https://..."
+                    className="w-full px-3 py-2 rounded-xl bg-[#0b0d13] border border-white/15 text-sm text-white"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs text-slate-400 mb-1">
+                      Script Tag or URL (Monetag MultiTag / Adsterra Social Bar)
+                    </label>
+                    <input
+                      type="text"
+                      value={adSlotForm.scriptUrl}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        const parsed = parseAdTagInput(raw);
+                        setAdSlotForm((prev) => ({
+                          ...prev,
+                          scriptUrl: raw,
+                          zoneId: prev.zoneId || parsed.zoneId || '',
+                        }));
+                      }}
+                      placeholder='Paste <script src="..."> or https://...js'
+                      className="w-full px-3 py-2 rounded-xl bg-[#0b0d13] border border-white/15 text-sm text-white"
+                    />
+                    {adSlotForm.scriptUrl.includes('<') && (
+                      <p className="mt-1 text-[11px] text-emerald-400 truncate">
+                        Extracted HTTPS src: {parseAdTagInput(adSlotForm.scriptUrl).url || 'Invalid URL'}
+                      </p>
+                    )}
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Zone ID (Optional)</label>
+                    <input
+                      type="text"
+                      value={adSlotForm.zoneId}
+                      onChange={(e) =>
+                        setAdSlotForm((prev) => ({ ...prev, zoneId: e.target.value }))
+                      }
+                      placeholder="e.g. 8812345"
+                      className="w-full px-3 py-2 rounded-xl bg-[#0b0d13] border border-white/15 text-sm text-white"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">
+                    Banner Iframe URL or &lt;iframe src=&quot;...&quot;&gt; (Optional inside Interstitial)
+                  </label>
+                  <input
+                    type="text"
+                    value={adSlotForm.bannerUrl}
+                    onChange={(e) =>
+                      setAdSlotForm((prev) => ({ ...prev, bannerUrl: e.target.value }))
+                    }
+                    placeholder="https://... banner embed URL"
+                    className="w-full px-3 py-2 rounded-xl bg-[#0b0d13] border border-white/15 text-sm text-white"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Admin Notes (Optional)</label>
+                  <input
+                    type="text"
+                    value={adSlotForm.notes}
+                    onChange={(e) =>
+                      setAdSlotForm((prev) => ({ ...prev, notes: e.target.value }))
+                    }
+                    placeholder="Account email / backup notes"
+                    className="w-full px-3 py-2 rounded-xl bg-[#0b0d13] border border-white/15 text-sm text-white"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={adSlotForm.active}
+                    onChange={(e) =>
+                      setAdSlotForm((prev) => ({ ...prev, active: e.target.checked }))
+                    }
+                    className="w-4 h-4 accent-emerald-500"
+                  />
+                  Account Active / Ready to Serve
+                </label>
+
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="w-full py-2.5 rounded-xl bg-red-600 hover:bg-red-500 text-white text-sm font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {saving
+                    ? 'Saving Live...'
+                    : editingAdSlotId
+                      ? 'Update Ad Account Live'
+                      : 'Save & Add Ad Account'}
+                </button>
+              </form>
+            </div>
+
+            {/* Right Column: Configured Accounts with 1-Click Instant Switch */}
+            <div className="rounded-2xl bg-[#131722] border border-white/10 p-5 sm:p-6 space-y-4">
+              <div>
+                <h3 className="font-['Outfit',sans-serif] text-base font-bold text-white flex items-center gap-2">
+                  <Zap size={17} className="text-amber-400" />
+                  Saved Ad Accounts ({currentAdsConfig.slots.length})
+                </h3>
+                <p className="text-xs text-slate-400 mt-1">
+                  Instant 1-click failover: if one Monetag or Adsterra account has any issue, tap{' '}
+                  <span className="text-white font-semibold">Set Active Live</span> on any backup
+                  account to switch all users in real time.
+                </p>
+              </div>
+
+              {currentAdsConfig.slots.length === 0 ? (
+                <div className="rounded-xl bg-[#0b0d13] border border-dashed border-white/15 p-6 text-center text-xs text-slate-400">
+                  No ad accounts added yet. Use the form on the left to add your Monetag or Adsterra
+                  accounts so you can hot-swap between them anytime.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {currentAdsConfig.slots.map((slot) => {
+                    const isPrimary = currentAdsConfig.activeSlotId === slot.id;
+                    const isServingNow = activeResolvedAd?.slot?.id === slot.id;
+                    const isBackup = currentAdsConfig.fallbackSlotId === slot.id;
+                    const usable = isUsableAdSlot(slot);
+
+                    return (
+                      <div
+                        key={slot.id}
+                        className={`rounded-xl border p-4 space-y-3 transition-colors ${
+                          isServingNow
+                            ? 'bg-emerald-500/10 border-emerald-500/40'
+                            : 'bg-[#0b0d13] border-white/10'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-bold text-sm text-white">{slot.label}</span>
+                              <span className="px-2 py-0.5 rounded bg-white/10 text-[10px] font-bold uppercase text-slate-300">
+                                {slot.network}
+                              </span>
+                              {isServingNow && (
+                                <span className="px-2 py-0.5 rounded bg-emerald-500 text-black text-[10px] font-extrabold">
+                                  {isPrimary ? 'ACTIVE LIVE' : 'SERVING AS BACKUP'}
+                                </span>
+                              )}
+                              {!isServingNow && isBackup && (
+                                <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[10px] font-bold">
+                                  BACKUP
+                                </span>
+                              )}
+                              {!slot.active && (
+                                <span className="px-2 py-0.5 rounded bg-red-500/20 text-red-300 border border-red-500/30 text-[10px] font-bold">
+                                  PAUSED
+                                </span>
+                              )}
+                              {slot.active && !usable && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-bold">
+                                  <ShieldAlert size={11} /> No URLs set
+                                </span>
+                              )}
+                            </div>
+                            {slot.notes && (
+                              <p className="text-[11px] text-slate-400 mt-1">{slot.notes}</p>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="text-[11px] text-slate-400 space-y-1 break-all">
+                          {slot.directLinkUrl && (
+                            <div>
+                              <span className="text-slate-300 font-semibold">Direct Link:</span>{' '}
+                              {slot.directLinkUrl}
+                            </div>
+                          )}
+                          {slot.backupDirectLinkUrl && (
+                            <div>
+                              <span className="text-slate-300 font-semibold">Backup Link:</span>{' '}
+                              {slot.backupDirectLinkUrl}
+                            </div>
+                          )}
+                          {slot.scriptUrl && (
+                            <div>
+                              <span className="text-slate-300 font-semibold">Script:</span>{' '}
+                              {slot.scriptUrl}
+                              {slot.zoneId ? ` (Zone: ${slot.zoneId})` : ''}
+                            </div>
+                          )}
+                          {slot.bannerUrl && (
+                            <div>
+                              <span className="text-slate-300 font-semibold">Banner:</span>{' '}
+                              {slot.bannerUrl}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          {!isPrimary && (
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => handleSwitchActiveAdSlot(slot.id)}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              <Zap size={12} /> Set Active Live
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => handleToggleAdSlotActive(slot.id)}
+                            className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-slate-200 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                          >
+                            {slot.active ? 'Pause' : 'Enable'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => handleEditAdSlot(slot)}
+                            className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-slate-200 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => handleDeleteAdSlot(slot.id)}
+                            className="px-3 py-1.5 rounded-lg bg-red-500/15 hover:bg-red-500/25 border border-red-500/30 text-red-300 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}
