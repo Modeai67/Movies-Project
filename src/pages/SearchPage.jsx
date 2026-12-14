@@ -1,12 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
-import { onValue, ref } from 'firebase/database';
 import { Search as SearchIcon, X } from 'lucide-react';
 import MovieCard from '../components/MovieCard';
 import { GridSkeleton } from '../components/Skeletons';
 import { mergeWithCatalog, useCatalogMovies } from '../data/catalogMovies';
-import { rtdb } from '../firebase';
+import { subscribeFastestMoviesFeed } from '../services/movieDataSource';
 import { searchMovies } from '../services/tmdb';
-import { fetchMoviesFromTurso } from '../services/tursoBackup';
 
 export default function SearchPage() {
   const [queryText, setQueryText] = useState('');
@@ -19,40 +17,10 @@ export default function SearchPage() {
   const [visibleCount, setVisibleCount] = useState(40);
 
   useEffect(() => {
-    if (!rtdb) return undefined;
-    let firebaseResponded = false;
-    const fallbackTimer = setTimeout(async () => {
-      if (!firebaseResponded) {
-        const tursoList = await fetchMoviesFromTurso().catch(() => []);
-        if (tursoList.length > 0) setRemoteMovies(tursoList);
-      }
-    }, 3500);
-
-    const unsub = onValue(
-      ref(rtdb, 'custom_movies'),
-      async (snap) => {
-        firebaseResponded = true;
-        clearTimeout(fallbackTimer);
-        const data = snap.val() || {};
-        const list = Object.entries(data).map(([id, val]) => ({ id, ...val }));
-        if (list.length > 0) {
-          setRemoteMovies(list);
-        } else {
-          const tursoList = await fetchMoviesFromTurso().catch(() => []);
-          if (tursoList.length > 0) setRemoteMovies(tursoList);
-        }
-      },
-      async () => {
-        firebaseResponded = true;
-        clearTimeout(fallbackTimer);
-        const tursoList = await fetchMoviesFromTurso().catch(() => []);
-        if (tursoList.length > 0) setRemoteMovies(tursoList);
-      }
-    );
-    return () => {
-      clearTimeout(fallbackTimer);
-      unsub();
-    };
+    return subscribeFastestMoviesFeed({
+      includeDrafts: false,
+      onMovies: (list) => setRemoteMovies(list),
+    });
   }, []);
 
   const customMovies = useMemo(

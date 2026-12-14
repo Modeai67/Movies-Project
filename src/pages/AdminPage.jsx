@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, Navigate, useLocation } from 'react-router-dom';
 import {
+  limitToLast,
   onValue,
+  orderByKey,
   push,
+  query,
   ref,
   remove,
   set,
@@ -23,10 +26,12 @@ import {
   Lock,
   LogOut,
   Plus,
+  RotateCcw,
   Search,
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
   Star,
   Trash2,
   Upload,
@@ -35,18 +40,34 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { mergeWithCatalog, useCatalogMovies } from '../data/catalogMovies';
+import ApkDownloadButton from '../components/ApkDownloadButton';
+import { loadCatalogMovies, mergeWithCatalog } from '../data/catalogMovies';
 import { DEFAULT_CATEGORIES, mergeCategories } from '../data/categories';
 import { rtdb } from '../firebase';
 import { getTodayKey } from '../services/analyticsTracker';
+import {
+  deleteAppApkWithFailover,
+  extractApkMetaFromFilename,
+  formatApkFileSize,
+  sanitizeApkUrl,
+  saveAppApkWithFailover,
+  uploadApkFileSmart,
+  useLatestAppApk,
+  validateApkFile,
+} from '../services/appApkService';
+import {
+  isRtdbHealthyNow,
+  markRtdbDegraded,
+  subscribeFastestMoviesFeed,
+} from '../services/movieDataSource';
 import {
   enrichMoviesWithRatings,
   resolveOnlineMovieMeta,
 } from '../services/ratingEnricher';
 import {
   deleteMovieFromTurso,
-  fetchMoviesFromTurso,
-  isTursoConfigured,
+  fetchAnalyticsFromTurso,
+  probeTursoAvailability,
   syncMovieToTurso,
   syncMoviesBatchToTurso,
 } from '../services/tursoBackup';
@@ -77,16 +98,75 @@ const hasDownloadDiff = (listA = [], listB = []) =>
 
 const deleteMovieIdsInBatches = async (ids, onProgress) => {
   const batchSize = 25;
+  let rtdbSuccess = 0;
+  let tursoSuccess = 0;
+  let rtdbFailed = false;
+  let lastError = null;
+  const tursoReady = await probeTursoAvailability().catch(() => false);
+
   for (let i = 0; i < ids.length; i += batchSize) {
     const batch = ids.slice(i, i + batchSize);
     await Promise.all(
       batch.map(async (id) => {
-        await remove(ref(rtdb, `custom_movies/${id}`));
-        await deleteMovieFromTurso(id).catch(() => {});
+        if (isRtdbHealthyNow()) {
+          try {
+            await remove(ref(rtdb, `custom_movies/${id}`));
+            rtdbSuccess++;
+          } catch (err) {
+            markRtdbDegraded();
+            rtdbFailed = true;
+            lastError = err;
+          }
+        } else {
+          rtdbFailed = true;
+        }
+        if (tursoReady) {
+          const ok = await deleteMovieFromTurso(id).catch(() => false);
+          if (ok) tursoSuccess++;
+        }
       })
     );
     if (onProgress) onProgress(Math.min(i + batch.length, ids.length), ids.length);
   }
+
+  if (ids.length > 0 && rtdbSuccess === 0 && tursoSuccess === 0 && lastError) {
+    throw lastError;
+  }
+  return { rtdbSuccess, tursoSuccess, rtdbFailed };
+};
+
+const writeSingleMovieWithFailover = async (
+  movieId,
+  fullMovie,
+  { isNew = false, patch = null } = {}
+) => {
+  let rtdbOk = false;
+  let lastError = null;
+
+  if (isRtdbHealthyNow()) {
+    try {
+      const targetRef = ref(rtdb, `custom_movies/${movieId}`);
+      if (isNew || !patch) {
+        await set(targetRef, fullMovie);
+      } else {
+        await update(targetRef, patch);
+      }
+      rtdbOk = true;
+    } catch (err) {
+      markRtdbDegraded();
+      lastError = err;
+    }
+  }
+
+  const tursoReady = await probeTursoAvailability().catch(() => false);
+  const tursoOk = tursoReady
+    ? await syncMovieToTurso(fullMovie).catch(() => false)
+    : false;
+
+  if (!rtdbOk && !tursoOk) {
+    throw lastError || new Error('Failed to save movie to Firebase and Turso.');
+  }
+  return { rtdbOk, tursoOk };
 };
 
 const createEmptyQuality = (quality = '720p', size = '1.1 GB') => ({
@@ -142,6 +222,7 @@ export default function AdminPage() {
   const [usersList, setUsersList] = useState([]);
   const [moviesList, setMoviesList] = useState([]);
   const [dailyStats, setDailyStats] = useState({});
+  const [tursoDailyStats, setTursoDailyStats] = useState({});
   const [visitorsByDay, setVisitorsByDay] = useState({});
   const [movieStats, setMovieStats] = useState({});
 
@@ -151,6 +232,44 @@ export default function AdminPage() {
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [copiedUid, setCopiedUid] = useState(false);
+  const [tursoReady, setTursoReady] = useState(null);
+  const [activeMoviesSource, setActiveMoviesSource] = useState('');
+  const [lastSyncedAt, setLastSyncedAt] = useState(0);
+
+  // Android APK management state
+  const liveApkConfig = useLatestAppApk();
+  const [apkForm, setApkForm] = useState(null);
+  const [apkTesting, setApkTesting] = useState(false);
+  const [apkTestMsg, setApkTestMsg] = useState('');
+  const [selectedApkFile, setSelectedApkFile] = useState(null);
+  const [apkUploadMode, setApkUploadMode] = useState('auto');
+  const [apkUploadProgress, setApkUploadProgress] = useState(0);
+  const [apkUploadLabel, setApkUploadLabel] = useState('');
+  const apkFileInputRef = useRef(null);
+
+  const defaultApkForm = useMemo(
+    () => ({
+      enabled: liveApkConfig?.enabled !== false,
+      appName: liveApkConfig?.appName || 'FilmyHub App',
+      versionName: liveApkConfig?.versionName || '1.0.0',
+      versionCode: String(liveApkConfig?.versionCode || 1),
+      apkUrl: liveApkConfig?.apkUrl || '',
+      backupUrl: liveApkConfig?.backupUrl || '',
+      fileSize: liveApkConfig?.fileSize || '',
+      minAndroid: liveApkConfig?.minAndroid || 'Android 7.0+',
+      whatsNew: liveApkConfig?.whatsNew || '',
+      storageProvider: liveApkConfig?.storageProvider || '',
+      fileName: liveApkConfig?.fileName || '',
+      tursoApkId: liveApkConfig?.tursoApkId || '',
+      tursoChunkCount: Number(liveApkConfig?.tursoChunkCount || 0),
+      chunkedTurso: Boolean(liveApkConfig?.chunkedTurso),
+    }),
+    [liveApkConfig]
+  );
+  const currentApkForm = apkForm || defaultApkForm;
+  const updateApkField = (field, value) => {
+    setApkForm((prev) => ({ ...(prev || defaultApkForm), [field]: value }));
+  };
 
   // Sub-admin grant form
   const [newAdminUid, setNewAdminUid] = useState('');
@@ -168,7 +287,6 @@ export default function AdminPage() {
   const [newAdminCategoryAccess, setNewAdminCategoryAccess] = useState('all');
   const [newAdminAllowedCategories, setNewAdminAllowedCategories] = useState({});
   const [adminLogs, setAdminLogs] = useState([]);
-  const catalogMovies = useCatalogMovies();
   const [adminVisibleCount, setAdminVisibleCount] = useState(50);
 
   // Categories, search, filter, bulk & import tools
@@ -204,31 +322,28 @@ export default function AdminPage() {
   }, []);
 
   useEffect(() => {
-    if (!user || !isActiveAdmin || !rtdb) return undefined;
-
-    const unsubMovies = onValue(
-      ref(rtdb, 'custom_movies'),
-      async (snap) => {
-        const data = snap.val() || {};
-        const list = Object.entries(data)
-          .map(([id, val]) => ({ id, ...val }))
-          .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-        if (list.length > 0) {
-          setMoviesList(list);
-        } else {
-          const backup = await fetchMoviesFromTurso().catch(() => []);
-          setMoviesList(backup);
-        }
-      },
-      async () => {
-        const backup = await fetchMoviesFromTurso().catch(() => []);
-        if (backup.length > 0) setMoviesList(backup);
-      }
-    );
-
+    let mounted = true;
+    probeTursoAvailability().then((ok) => {
+      if (mounted) setTursoReady(Boolean(ok));
+    });
     return () => {
-      unsubMovies();
+      mounted = false;
     };
+  }, []);
+
+  useEffect(() => {
+    if (!user || !isActiveAdmin) return undefined;
+
+    return subscribeFastestMoviesFeed({
+      includeDrafts: true,
+      preferRealtime: true,
+      cacheKey: `admin_movies_${user.uid}`,
+      onMovies: (list) => {
+        setMoviesList(list);
+        setLastSyncedAt(Date.now());
+      },
+      onSourceChange: (src) => setActiveMoviesSource(src),
+    });
   }, [user, isActiveAdmin]);
 
   useEffect(() => {
@@ -241,6 +356,11 @@ export default function AdminPage() {
       },
       () => {}
     );
+    return () => unsubAdmins();
+  }, [isSuperAdmin]);
+
+  useEffect(() => {
+    if (!isSuperAdmin || tab !== 'admins' || !rtdb) return undefined;
     const unsubUsers = onValue(
       ref(rtdb, 'users'),
       (snap) => {
@@ -249,42 +369,86 @@ export default function AdminPage() {
       },
       () => {}
     );
-    const unsubLogs = onValue(
+    const logsQuery = query(
       ref(rtdb, 'admin_logs'),
+      orderByKey(),
+      limitToLast(100)
+    );
+    const unsubLogs = onValue(
+      logsQuery,
       (snap) => {
         const data = snap.val() || {};
         const list = Object.entries(data)
           .map(([id, val]) => ({ id, ...val }))
-          .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
-          .slice(0, 100);
+          .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
         setAdminLogs(list);
       },
       () => {}
     );
     return () => {
-      unsubAdmins();
       unsubUsers();
       unsubLogs();
     };
-  }, [isSuperAdmin]);
+  }, [isSuperAdmin, tab]);
 
   useEffect(() => {
-    if (!isActiveAdmin || !adminPermissions.canViewAnalytics || !rtdb) return undefined;
-    const unsubDaily = onValue(ref(rtdb, 'analytics/daily'), (snap) => {
-      setDailyStats(snap.val() || {});
-    });
-    const unsubVisitors = onValue(ref(rtdb, 'analytics/visitors'), (snap) => {
-      setVisitorsByDay(snap.val() || {});
-    });
-    const unsubMovieStats = onValue(ref(rtdb, 'analytics/movies'), (snap) => {
-      setMovieStats(snap.val() || {});
-    });
+    if (!isActiveAdmin || !adminPermissions.canViewAnalytics || tab !== 'analytics') {
+      return undefined;
+    }
+
+    let cancelled = false;
+    fetchAnalyticsFromTurso()
+      .then((stats) => {
+        if (!cancelled && stats && Object.keys(stats).length > 0) {
+          setTursoDailyStats(stats);
+        }
+      })
+      .catch(() => {});
+
+    if (!rtdb || !isRtdbHealthyNow()) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const dailyQuery = query(
+      ref(rtdb, 'analytics/daily'),
+      orderByKey(),
+      limitToLast(60)
+    );
+    const visitorsQuery = query(
+      ref(rtdb, 'analytics/visitors'),
+      orderByKey(),
+      limitToLast(30)
+    );
+    const unsubDaily = onValue(
+      dailyQuery,
+      (snap) => {
+        setDailyStats(snap.val() || {});
+      },
+      () => markRtdbDegraded()
+    );
+    const unsubVisitors = onValue(
+      visitorsQuery,
+      (snap) => {
+        setVisitorsByDay(snap.val() || {});
+      },
+      () => markRtdbDegraded()
+    );
+    const unsubMovieStats = onValue(
+      ref(rtdb, 'analytics/movies'),
+      (snap) => {
+        setMovieStats(snap.val() || {});
+      },
+      () => markRtdbDegraded()
+    );
     return () => {
+      cancelled = true;
       unsubDaily();
       unsubVisitors();
       unsubMovieStats();
     };
-  }, [isActiveAdmin, adminPermissions.canViewAnalytics]);
+  }, [isActiveAdmin, adminPermissions.canViewAnalytics, tab]);
 
   const categories = useMemo(
     () => mergeCategories(customCategories),
@@ -307,60 +471,66 @@ export default function AdminPage() {
     ? movieForm.category
     : accessibleCategories[0] || '';
 
-  const categoryCounts = useMemo(() => {
+  const {
+    categoryCounts,
+    movieStatsSummary,
+    duplicateRemoteMovies,
+    workingLinksSet,
+  } = useMemo(() => {
     const counts = {};
     for (const c of categories) counts[c] = 0;
-    for (const m of moviesList) {
-      const cat = m.category || 'Uncategorized';
-      counts[cat] = (counts[cat] || 0) + 1;
-    }
-    return counts;
-  }, [categories, moviesList]);
 
-  const movieStatsSummary = useMemo(() => {
     let featuredCount = 0;
     let draftCount = 0;
     let missingLinksCount = 0;
-    for (const m of moviesList) {
-      if (m.featured) featuredCount++;
-      if (m.status === 'draft') draftCount++;
-      if (!getMovieLinkStats(m).hasWorkingLinks) missingLinksCount++;
-    }
-    return {
-      total: moviesList.length,
-      featuredCount,
-      draftCount,
-      missingLinksCount,
-    };
-  }, [moviesList]);
-
-  const duplicateRemoteMovies = useMemo(() => {
     const bestByKey = new Map();
     const extras = [];
+    const workingSet = new Set();
+
     for (const m of moviesList) {
+      const cat = m.category || 'Uncategorized';
+      counts[cat] = (counts[cat] || 0) + 1;
+      if (m.featured) featuredCount++;
+      if (m.status === 'draft') draftCount++;
+
+      if (getMovieLinkStats(m).hasWorkingLinks) {
+        workingSet.add(String(m.id));
+      } else {
+        missingLinksCount++;
+      }
+
       const key = movieIdentityKey(m);
       const prev = bestByKey.get(key);
       if (!prev) {
         bestByKey.set(key, m);
-        continue;
-      }
-      if (scoreMovieForKeep(m) > scoreMovieForKeep(prev)) {
+      } else if (scoreMovieForKeep(m) > scoreMovieForKeep(prev)) {
         extras.push(prev);
         bestByKey.set(key, m);
       } else {
         extras.push(m);
       }
     }
-    return extras;
-  }, [moviesList]);
+
+    return {
+      categoryCounts: counts,
+      movieStatsSummary: {
+        total: moviesList.length,
+        featuredCount,
+        draftCount,
+        missingLinksCount,
+      },
+      duplicateRemoteMovies: extras,
+      workingLinksSet: workingSet,
+    };
+  }, [categories, moviesList]);
 
   const filteredMovies = useMemo(() => {
     const q = movieSearch.trim().toLowerCase();
-    let list = moviesList.filter((m) => {
+    const list = moviesList.filter((m) => {
       if (movieCategoryFilter !== 'All' && (m.category || '') !== movieCategoryFilter) {
         return false;
       }
-      if (movieSort === 'missing_links' && getMovieLinkStats(m).hasWorkingLinks) {
+      if (movieSort === 'missing_links' && workingLinksSet.has(String(m.id))) {
         return false;
       }
       if (movieSort === 'drafts' && m.status !== 'draft') return false;
@@ -376,14 +546,40 @@ export default function AdminPage() {
       );
     });
 
-    list = [...list].sort((a, b) => {
-      if (movieSort === 'title') return (a.title || '').localeCompare(b.title || '');
-      if (movieSort === 'year') return Number(b.year || 0) - Number(a.year || 0);
-      if (movieSort === 'rating') return Number(b.vote_average || 0) - Number(a.vote_average || 0);
-      return Number(b.createdAt || 0) - Number(a.createdAt || 0);
-    });
+    if (movieSort === 'title') {
+      return [...list].sort((a, b) => (a.title || '').localeCompare(b.title || ''));
+    }
+    if (movieSort === 'year') {
+      return [...list].sort((a, b) => Number(b.year || 0) - Number(a.year || 0));
+    }
+    if (movieSort === 'rating') {
+      return [...list].sort((a, b) => Number(b.vote_average || 0) - Number(a.vote_average || 0));
+    }
     return list;
-  }, [moviesList, movieCategoryFilter, movieSearch, movieSort]);
+  }, [moviesList, workingLinksSet, movieCategoryFilter, movieSearch, movieSort]);
+
+  const mergedDailyStats = useMemo(() => {
+    const merged = { ...tursoDailyStats };
+    for (const [dateKey, row] of Object.entries(dailyStats)) {
+      const prev = merged[dateKey] || {};
+      merged[dateKey] = {
+        date: dateKey,
+        pageViews: Math.max(Number(prev.pageViews || 0), Number(row?.pageViews || 0)),
+        movieViews: Math.max(Number(prev.movieViews || 0), Number(row?.movieViews || 0)),
+        downloads: Math.max(Number(prev.downloads || 0), Number(row?.downloads || 0)),
+        updatedAt: Math.max(Number(prev.updatedAt || 0), Number(row?.updatedAt || 0)),
+      };
+    }
+    return merged;
+  }, [dailyStats, tursoDailyStats]);
+
+  const topAnalyticsMovies = useMemo(
+    () =>
+      Object.values(movieStats)
+        .sort((a, b) => Number(b?.views || 0) - Number(a?.views || 0))
+        .slice(0, 100),
+    [movieStats]
+  );
 
   const filteredAdmins = useMemo(() => {
     const q = adminSearch.trim().toLowerCase();
@@ -597,7 +793,7 @@ export default function AdminPage() {
   };
 
   const logAdminAction = async (action, target) => {
-    if (!user) return;
+    if (!user || !isRtdbHealthyNow()) return;
     try {
       await push(ref(rtdb, 'admin_logs'), {
         actorUid: user.uid,
@@ -613,6 +809,26 @@ export default function AdminPage() {
     } catch {
       // Non-fatal
     }
+  };
+
+  const upsertLocalMovies = (items = []) => {
+    if (!Array.isArray(items) || items.length === 0) return;
+    const incomingMap = new Map(items.map((item) => [String(item.id), item]));
+    setMoviesList((prev) => {
+      const next = prev.map((m) => incomingMap.get(String(m.id)) || m);
+      for (const [id, movie] of incomingMap.entries()) {
+        if (!prev.some((p) => String(p.id) === id)) {
+          next.unshift(movie);
+        }
+      }
+      return next.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    });
+  };
+
+  const removeLocalMovieIds = (ids = []) => {
+    if (!Array.isArray(ids) || ids.length === 0) return;
+    const removedSet = new Set(ids.map(String));
+    setMoviesList((prev) => prev.filter((m) => !removedSet.has(String(m.id))));
   };
 
   const buildFormFromMovie = (m, asCopy = false) => ({
@@ -740,10 +956,21 @@ export default function AdminPage() {
           setSaving(false);
           return;
         }
-        await update(ref(rtdb, `custom_movies/${editingMovieId}`), payload);
-        await syncMovieToTurso({ id: editingMovieId, ...payload }).catch(() => {});
+        const prevEntry =
+          moviesList.find((m) => String(m.id) === String(editingMovieId)) || {};
+        const fullEdited = { ...prevEntry, ...payload, id: editingMovieId };
+        const { rtdbOk, tursoOk } = await writeSingleMovieWithFailover(
+          editingMovieId,
+          fullEdited,
+          { patch: payload }
+        );
+        if (!rtdbOk && tursoOk) upsertLocalMovies([fullEdited]);
         await logAdminAction('Edited Movie', payload.title);
-        setStatusMsg(`Updated "${payload.title}"${ratingNote} in Firebase!`);
+        setStatusMsg(
+          !rtdbOk
+            ? `Updated "${payload.title}"${ratingNote} in Turso (Firebase failover)!`
+            : `Updated "${payload.title}"${ratingNote}${tursoOk ? ' (Firebase + Turso)' : ' in Firebase'}!`
+        );
         setEditingMovieId(null);
       } else {
         if (!adminPermissions.canAddMovies) {
@@ -761,27 +988,41 @@ export default function AdminPage() {
             setSaving(false);
             return;
           }
-          await update(ref(rtdb, `custom_movies/${existingByKey.id}`), {
-            ...payload,
-            id: existingByKey.id,
-          });
-          await syncMovieToTurso({ ...existingByKey, ...payload }).catch(() => {});
+          const fullUpdated = { ...existingByKey, ...payload, id: existingByKey.id };
+          const { rtdbOk, tursoOk } = await writeSingleMovieWithFailover(
+            existingByKey.id,
+            fullUpdated,
+            { patch: { ...payload, id: existingByKey.id } }
+          );
+          if (!rtdbOk && tursoOk) upsertLocalMovies([fullUpdated]);
           await logAdminAction('Updated Existing Movie (Deduplicated)', payload.title);
           setStatusMsg(
-            `"${payload.title}" already existed — updated existing entry${ratingNote} instead of creating a duplicate!`
+            `"${payload.title}" already existed — updated existing entry${ratingNote}${
+              !rtdbOk ? ' in Turso (Firebase failover)' : tursoOk ? ' (Firebase + Turso)' : ''
+            } instead of creating a duplicate!`
           );
         } else {
-          const newRef = push(ref(rtdb, 'custom_movies'));
+          const newId = rtdb
+            ? push(ref(rtdb, 'custom_movies')).key
+            : `turso_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
           const fullMovie = {
             ...payload,
-            id: newRef.key,
+            id: newId,
             createdBy: user.uid,
             createdAt: Date.now(),
           };
-          await set(newRef, fullMovie);
-          await syncMovieToTurso(fullMovie).catch(() => {});
+          const { rtdbOk, tursoOk } = await writeSingleMovieWithFailover(
+            newId,
+            fullMovie,
+            { isNew: true }
+          );
+          if (!rtdbOk && tursoOk) upsertLocalMovies([fullMovie]);
           await logAdminAction('Published Movie', payload.title);
-          setStatusMsg(`Published "${payload.title}"${ratingNote} live to Firebase!`);
+          setStatusMsg(
+            !rtdbOk
+              ? `Published "${payload.title}"${ratingNote} to Turso (Firebase failover)!`
+              : `Published "${payload.title}"${ratingNote}${tursoOk ? ' (Firebase + Turso)' : ' live to Firebase'}!`
+          );
         }
       }
       setMovieForm({
@@ -822,16 +1063,23 @@ export default function AdminPage() {
     }
     try {
       const nextVal = !m.featured;
-      await update(ref(rtdb, `custom_movies/${m.id}`), {
+      const patch = {
         featured: nextVal,
         updatedBy: user.uid,
         updatedAt: Date.now(),
-      });
+      };
+      const fullMovie = { ...m, ...patch };
+      const { rtdbOk, tursoOk } = await writeSingleMovieWithFailover(
+        m.id,
+        fullMovie,
+        { patch }
+      );
+      if (!rtdbOk && tursoOk) upsertLocalMovies([fullMovie]);
       await logAdminAction(nextVal ? 'Featured Movie' : 'Unfeatured Movie', m.title);
       setStatusMsg(
         nextVal
-          ? `"${m.title}" pinned as Featured Hero!`
-          : `Removed Featured flag from "${m.title}".`
+          ? `"${m.title}" pinned as Featured Hero!${!rtdbOk ? ' (Turso failover)' : ''}`
+          : `Removed Featured flag from "${m.title}".${!rtdbOk ? ' (Turso failover)' : ''}`
       );
     } catch (err) {
       setErrorMsg(err.message || 'Failed to update featured flag.');
@@ -844,11 +1092,15 @@ export default function AdminPage() {
       return;
     }
     try {
-      await remove(ref(rtdb, `custom_movies/${movieId}`));
-      await deleteMovieFromTurso(movieId).catch(() => {});
+      const { rtdbFailed, tursoSuccess } = await deleteMovieIdsInBatches([movieId]);
+      if (rtdbFailed && tursoSuccess > 0) removeLocalMovieIds([movieId]);
       await logAdminAction('Deleted Movie', title);
       setSelectedMovieIds((prev) => prev.filter((id) => id !== movieId));
-      setStatusMsg(`Deleted "${title}" from Firebase${isTursoConfigured() ? ' + Turso' : ''}.`);
+      setStatusMsg(
+        rtdbFailed
+          ? `Deleted "${title}" from Turso (Firebase failover).`
+          : `Deleted "${title}" from Firebase${tursoSuccess > 0 ? ' + Turso' : ''}.`
+      );
     } catch (err) {
       setErrorMsg(err.message || 'Failed to delete movie.');
     }
@@ -887,17 +1139,53 @@ export default function AdminPage() {
           selectedMovieIds.includes(m.id) &&
           adminPermissions.canAccessCategory(m.category)
       );
-      await Promise.all(
-        movable.map((m) =>
-          update(ref(rtdb, `custom_movies/${m.id}`), {
-            category: targetCat,
-            updatedBy: user.uid,
-            updatedAt: Date.now(),
-          })
-        )
-      );
+      const now = Date.now();
+      const updatedMovable = movable.map((m) => ({
+        ...m,
+        category: targetCat,
+        updatedBy: user.uid,
+        updatedAt: now,
+      }));
+
+      let rtdbOk = false;
+      let lastError = null;
+      if (isRtdbHealthyNow()) {
+        try {
+          for (let i = 0; i < movable.length; i += 25) {
+            const chunk = movable.slice(i, i + 25);
+            await Promise.all(
+              chunk.map((m) =>
+                update(ref(rtdb, `custom_movies/${m.id}`), {
+                  category: targetCat,
+                  updatedBy: user.uid,
+                  updatedAt: now,
+                })
+              )
+            );
+          }
+          rtdbOk = true;
+        } catch (err) {
+          markRtdbDegraded();
+          lastError = err;
+        }
+      }
+
+      const tursoAvailable = await probeTursoAvailability().catch(() => false);
+      const tursoOk = tursoAvailable
+        ? await syncMoviesBatchToTurso(updatedMovable).catch(() => false)
+        : false;
+
+      if (!rtdbOk && !tursoOk) {
+        throw lastError || new Error('Bulk category move failed.');
+      }
+      if (!rtdbOk && tursoOk) upsertLocalMovies(updatedMovable);
+
       await logAdminAction(`Bulk Moved to ${targetCat}`, `${movable.length} movies`);
-      setStatusMsg(`Moved ${movable.length} movies to "${targetCat}".`);
+      setStatusMsg(
+        !rtdbOk
+          ? `Moved ${movable.length} movies to "${targetCat}" in Turso (Firebase failover).`
+          : `Moved ${movable.length} movies to "${targetCat}"${tursoOk ? ' (Firebase + Turso)' : ''}.`
+      );
       setSelectedMovieIds([]);
     } catch (err) {
       setErrorMsg(err.message || 'Bulk category move failed.');
@@ -924,14 +1212,18 @@ export default function AdminPage() {
     setErrorMsg('');
     setStatusMsg('');
     try {
-      for (let i = 0; i < deletable.length; i += 10) {
-        const batch = deletable.slice(i, i + 10);
-        await Promise.all(
-          batch.map((m) => remove(ref(rtdb, `custom_movies/${m.id}`)))
-        );
-      }
+      const deletableIds = deletable.map((m) => m.id);
+      const { rtdbFailed, tursoSuccess } = await deleteMovieIdsInBatches(
+        deletableIds,
+        (done, total) => setStatusMsg(`Deleting movies: ${done} / ${total}...`)
+      );
+      if (rtdbFailed && tursoSuccess > 0) removeLocalMovieIds(deletableIds);
       await logAdminAction('Bulk Deleted Movies', `${deletable.length} movies`);
-      setStatusMsg(`Deleted ${deletable.length} movies from Firebase.`);
+      setStatusMsg(
+        rtdbFailed
+          ? `Deleted ${deletable.length} movies from Turso (Firebase failover).`
+          : `Deleted ${deletable.length} movies from Firebase${tursoSuccess > 0 ? ' + Turso' : ''}.`
+      );
       setSelectedMovieIds([]);
     } catch (err) {
       setErrorMsg(err.message || 'Bulk delete failed.');
@@ -1057,22 +1349,57 @@ export default function AdminPage() {
     }
 
     const batchSize = 25;
-    for (let i = 0; i < finalToWrite.length; i += batchSize) {
-      const batch = finalToWrite.slice(i, i + batchSize);
-      await Promise.all(
-        batch.map((movie) =>
-          set(ref(rtdb, `custom_movies/${movie.id}`), movie)
-        )
-      );
-      const done = Math.min(i + batch.length, finalToWrite.length);
-      setStatusMsg(`Syncing ${done} / ${finalToWrite.length} new/updated movies to Firebase...`);
+    let rtdbSavedCount = 0;
+    let rtdbFailed = false;
+    let lastRtdbError = null;
+
+    if (finalToWrite.length > 0 && isRtdbHealthyNow()) {
+      for (let i = 0; i < finalToWrite.length; i += batchSize) {
+        const batch = finalToWrite.slice(i, i + batchSize);
+        try {
+          await Promise.all(
+            batch.map((movie) => set(ref(rtdb, `custom_movies/${movie.id}`), movie))
+          );
+          rtdbSavedCount += batch.length;
+          setStatusMsg(
+            `Syncing ${rtdbSavedCount} / ${finalToWrite.length} new/updated movies to Firebase...`
+          );
+        } catch (err) {
+          markRtdbDegraded();
+          rtdbFailed = true;
+          lastRtdbError = err;
+          break;
+        }
+      }
+    } else if (finalToWrite.length > 0) {
+      rtdbFailed = true;
     }
 
-    await deleteMovieIdsInBatches(staleIdsToDelete);
+    const tursoReadyNow = await probeTursoAvailability().catch(() => false);
+    let tursoSynced = false;
+    if (tursoReadyNow && finalToWrite.length > 0) {
+      tursoSynced = await syncMoviesBatchToTurso(finalToWrite, (done, total) => {
+        setStatusMsg(
+          rtdbFailed
+            ? `Firebase limit/offline — failover saving ${done} / ${total} movies to Turso...`
+            : `Mirroring ${done} / ${total} new/updated movies to Turso...`
+        );
+      }).catch(() => false);
+    }
+
+    if (finalToWrite.length > 0 && rtdbSavedCount === 0 && !tursoSynced) {
+      throw lastRtdbError || new Error('Failed to sync movies to Firebase and Turso.');
+    }
+
+    const deleteRes = await deleteMovieIdsInBatches(staleIdsToDelete);
+    if (rtdbFailed && tursoSynced) upsertLocalMovies(finalToWrite);
+    if (deleteRes.rtdbFailed && deleteRes.tursoSuccess > 0) {
+      removeLocalMovieIds(staleIdsToDelete);
+    }
 
     await logAdminAction(
       actionLabel,
-      `+${addedCount} new, ${updatedCount} updated, ${skippedCount} skipped, ${autoRatedCount} auto-rated, ${staleIdsToDelete.length} replaced`
+      `+${addedCount} new, ${updatedCount} updated, ${skippedCount} skipped, ${autoRatedCount} auto-rated, ${staleIdsToDelete.length} replaced${rtdbFailed ? ' (Turso failover)' : ''}`
     );
     return {
       addedCount,
@@ -1080,6 +1407,8 @@ export default function AdminPage() {
       skippedCount,
       autoRatedCount,
       cleanedCount: staleIdsToDelete.length,
+      rtdbFailed,
+      tursoSynced,
     };
   };
 
@@ -1188,17 +1517,22 @@ export default function AdminPage() {
         return;
       }
 
-      await deleteMovieIdsInBatches(
+      const { rtdbFailed, tursoSuccess } = await deleteMovieIdsInBatches(
         deletable.map((m) => m.id),
         (done, total) => setStatusMsg(`Cleaning duplicates: ${done} / ${total}...`)
       );
+      if (rtdbFailed && tursoSuccess > 0) {
+        removeLocalMovieIds(deletable.map((m) => m.id));
+      }
 
       await logAdminAction(
         'Cleaned Duplicate Movies',
         `${deletable.length} removed (${noLinksOrBrokenCount} no-link/broken, ${redundantWorkingCount} redundant)`
       );
       setStatusMsg(
-        `Removed ${deletable.length} duplicates (${noLinksOrBrokenCount} without working links). Working-link movies were kept!`
+        `Removed ${deletable.length} duplicates (${noLinksOrBrokenCount} without working links)${
+          rtdbFailed ? ' via Turso failover' : ''
+        }. Working-link movies were kept!`
       );
     } catch (err) {
       setErrorMsg(err.message || 'Failed to clean duplicates.');
@@ -1212,28 +1546,35 @@ export default function AdminPage() {
       setErrorMsg('You do not have permission to add movies to Firebase.');
       return;
     }
-    const targetMovies = catalogMovies.filter((m) => {
-      if (categoryOnly && movieCategoryFilter !== 'All' && m.category !== movieCategoryFilter) {
-        return false;
-      }
-      return adminPermissions.canAccessCategory(m.category);
-    });
-    if (targetMovies.length === 0) {
-      setErrorMsg('No local catalog movies match your category filter or permissions.');
-      return;
-    }
     setSaving(true);
     setErrorMsg('');
-    setStatusMsg('');
+    setStatusMsg('Loading local catalog database...');
     try {
+      const catalogMovies = await loadCatalogMovies();
+      const targetMovies = catalogMovies.filter((m) => {
+        if (categoryOnly && movieCategoryFilter !== 'All' && m.category !== movieCategoryFilter) {
+          return false;
+        }
+        return adminPermissions.canAccessCategory(m.category);
+      });
+      if (targetMovies.length === 0) {
+        setErrorMsg('No local catalog movies match your category filter or permissions.');
+        setStatusMsg('');
+        return;
+      }
       const summary = await writeMoviesBatchToFirebase(
         targetMovies,
         categoryOnly && movieCategoryFilter !== 'All'
           ? `Synced ${movieCategoryFilter} Catalog to Firebase`
           : 'Synced Local Catalog to Firebase'
       );
+      const targetDesc = summary.rtdbFailed
+        ? 'Turso Failover'
+        : summary.tursoSynced
+        ? 'Firebase + Turso'
+        : 'Firebase';
       setStatusMsg(
-        `Firebase Sync Complete: ${summary.addedCount} added, ${summary.updatedCount} updated, ${summary.skippedCount} already up-to-date${
+        `${targetDesc} Sync Complete: ${summary.addedCount} added, ${summary.updatedCount} updated, ${summary.skippedCount} already up-to-date${
           summary.autoRatedCount > 0 ? `, ${summary.autoRatedCount} auto-rated` : ''
         }${summary.cleanedCount > 0 ? `, ${summary.cleanedCount} old duplicates replaced` : ''}!`
       );
@@ -1382,10 +1723,15 @@ export default function AdminPage() {
     setErrorMsg('');
     setStatusMsg('');
     let updatedCount = 0;
+    let rtdbFailedAny = false;
+    let tursoSavedAny = false;
     try {
+      const tursoReadyNow = await probeTursoAvailability().catch(() => false);
       const batchSize = 15;
       for (let i = 0; i < targets.length; i += batchSize) {
         const batch = targets.slice(i, i + batchSize);
+        const patchedBatch = [];
+
         await Promise.all(
           batch.map(async (m) => {
             const meta = await resolveOnlineMovieMeta({
@@ -1405,18 +1751,54 @@ export default function AdminPage() {
             if (meta.trailerKey && !m.trailerUrl) patch.trailerUrl = meta.trailerKey;
             if (Object.keys(patch).length > 0) {
               patch.updatedAt = Date.now();
-              await set(ref(rtdb, `custom_movies/${m.id}`), { ...m, ...patch });
+              patchedBatch.push({ ...m, ...patch });
             }
           })
         );
+
+        if (patchedBatch.length > 0) {
+          let batchRtdbOk = false;
+          let lastErr = null;
+          if (isRtdbHealthyNow()) {
+            try {
+              await Promise.all(
+                patchedBatch.map((movie) =>
+                  set(ref(rtdb, `custom_movies/${movie.id}`), movie)
+                )
+              );
+              batchRtdbOk = true;
+            } catch (err) {
+              markRtdbDegraded();
+              rtdbFailedAny = true;
+              lastErr = err;
+            }
+          } else {
+            rtdbFailedAny = true;
+          }
+
+          const batchTursoOk = tursoReadyNow
+            ? await syncMoviesBatchToTurso(patchedBatch).catch(() => false)
+            : false;
+          if (batchTursoOk) tursoSavedAny = true;
+
+          if (!batchRtdbOk && !batchTursoOk) {
+            throw lastErr || new Error('Failed to save ratings to Firebase or Turso.');
+          }
+          if (!batchRtdbOk && batchTursoOk) {
+            upsertLocalMovies(patchedBatch);
+          }
+        }
+
         const done = Math.min(i + batch.length, targets.length);
         setStatusMsg(
-          `Fetching IMDb ratings: ${done} / ${targets.length} checked (${updatedCount} saved to Firebase)...`
+          `Fetching IMDb ratings: ${done} / ${targets.length} checked (${updatedCount} saved)...`
         );
       }
-      await logAdminAction('Enriched IMDb Ratings in Firebase', `${updatedCount} movies`);
+      await logAdminAction('Enriched IMDb Ratings', `${updatedCount} movies`);
       setStatusMsg(
-        `Saved ${updatedCount} real IMDb ratings directly into Firebase Realtime Database!`
+        rtdbFailedAny && tursoSavedAny
+          ? `Saved ${updatedCount} real IMDb ratings into Turso (Firebase failover)!`
+          : `Saved ${updatedCount} real IMDb ratings into Firebase${tursoSavedAny ? ' + Turso' : ''}!`
       );
     } catch (err) {
       setErrorMsg(err.message || 'Failed to enrich Firebase ratings.');
@@ -1430,34 +1812,45 @@ export default function AdminPage() {
       setErrorMsg('You do not have permission to sync movies.');
       return;
     }
-    const targetMovies = catalogMovies.filter((m) => {
-      if (movieCategoryFilter !== 'All' && m.category !== movieCategoryFilter) {
-        return false;
-      }
-      return adminPermissions.canAccessCategory(m.category);
-    });
-    if (targetMovies.length === 0) {
-      setErrorMsg('No catalog movies match your current category filter or permissions.');
-      return;
-    }
     setSaving(true);
     setErrorMsg('');
-    setStatusMsg('');
+    setStatusMsg('Loading local catalog database...');
     try {
+      const catalogMovies = await loadCatalogMovies();
+      const targetMovies = catalogMovies.filter((m) => {
+        if (movieCategoryFilter !== 'All' && m.category !== movieCategoryFilter) {
+          return false;
+        }
+        return adminPermissions.canAccessCategory(m.category);
+      });
+      if (targetMovies.length === 0) {
+        setErrorMsg('No catalog movies match your current category filter or permissions.');
+        setStatusMsg('');
+        return;
+      }
       const summary = await writeMoviesBatchToFirebase(
         targetMovies,
         movieCategoryFilter !== 'All'
           ? `Synced ${movieCategoryFilter} to Firebase + Turso`
           : 'Synced Full Catalog to Firebase + Turso'
       );
-      if (isTursoConfigured()) {
-        await syncMoviesBatchToTurso(targetMovies, (done, total) => {
-          setStatusMsg(`Firebase done! Syncing ${done} / ${total} movies to Turso...`);
-        });
+      const tursoAvailable = await probeTursoAvailability().catch(() => false);
+      setTursoReady(Boolean(tursoAvailable));
+
+      let fullTursoSynced = summary.tursoSynced && summary.skippedCount === 0;
+      if (tursoAvailable && !fullTursoSynced) {
+        fullTursoSynced = await syncMoviesBatchToTurso(targetMovies, (done, total) => {
+          setStatusMsg(`Syncing ${done} / ${total} movies to Turso...`);
+        }).catch(() => false);
+      }
+
+      if (tursoAvailable && fullTursoSynced) {
         setStatusMsg(
-          `Synced Firebase (+${summary.addedCount} new, ${summary.updatedCount} updated, ${summary.skippedCount} skipped${
-            summary.autoRatedCount > 0 ? `, ${summary.autoRatedCount} auto-rated` : ''
-          }${summary.cleanedCount > 0 ? `, ${summary.cleanedCount} duplicates replaced` : ''}) & Turso (${targetMovies.length} movies)!`
+          summary.rtdbFailed
+            ? `Synced ${targetMovies.length} movies to Turso (Firebase unavailable/limit failover)!`
+            : `Synced Firebase (+${summary.addedCount} new, ${summary.updatedCount} updated, ${summary.skippedCount} skipped${
+                summary.autoRatedCount > 0 ? `, ${summary.autoRatedCount} auto-rated` : ''
+              }${summary.cleanedCount > 0 ? `, ${summary.cleanedCount} duplicates replaced` : ''}) & Turso (${targetMovies.length} movies)!`
         );
       } else {
         setStatusMsg(
@@ -1474,27 +1867,34 @@ export default function AdminPage() {
   };
 
   const handleSyncAllToTurso = async () => {
-    if (!isTursoConfigured()) {
+    const tursoAvailable = await probeTursoAvailability().catch(() => false);
+    setTursoReady(Boolean(tursoAvailable));
+    if (!tursoAvailable) {
       setErrorMsg(
-        'Browser Turso proxy is disabled for security. Run "npm run sync-turso" in terminal or configure VITE_TURSO_PROXY_URL.'
+        'Turso proxy (/api/turso) is not configured yet. Add TURSO_DATABASE_URL and TURSO_AUTH_TOKEN on Netlify, or run "npm run sync-turso" locally.'
       );
-      return;
-    }
-    const allToSync = mergeWithCatalog(moviesList, catalogMovies).filter((m) =>
-      movieCategoryFilter === 'All' ? true : m.category === movieCategoryFilter
-    );
-    if (allToSync.length === 0) {
-      setErrorMsg('No movies found to sync to Turso.');
       return;
     }
     setSaving(true);
     setErrorMsg('');
-    setStatusMsg('');
+    setStatusMsg('Loading local catalog database...');
     try {
-      await syncMoviesBatchToTurso(allToSync, (done, total) => {
+      const catalogMovies = await loadCatalogMovies();
+      const allToSync = mergeWithCatalog(moviesList, catalogMovies).filter((m) =>
+        movieCategoryFilter === 'All' ? true : m.category === movieCategoryFilter
+      );
+      if (allToSync.length === 0) {
+        setErrorMsg('No movies found to sync to Turso.');
+        setStatusMsg('');
+        return;
+      }
+      const ok = await syncMoviesBatchToTurso(allToSync, (done, total) => {
         setStatusMsg(`Syncing ${done} / ${total} movies to Turso...`);
       });
-      setStatusMsg(`Synced ${allToSync.length} movies to Turso backup database!`);
+      if (!ok) {
+        throw new Error('Turso sync returned an incomplete response.');
+      }
+      setStatusMsg(`Synced ${allToSync.length} movies to Turso edge database!`);
     } catch (err) {
       setErrorMsg(err.message || 'Turso sync failed.');
     } finally {
@@ -1638,6 +2038,367 @@ export default function AdminPage() {
     setStatusMsg('Cleared admin activity logs.');
   };
 
+  const handleTestApkUrl = async () => {
+    const cleanUrl = sanitizeApkUrl(currentApkForm.apkUrl);
+    if (!cleanUrl) {
+      setApkTestMsg('Invalid APK URL. Use https://... or a /downloads/...apk path.');
+      return;
+    }
+    setApkTesting(true);
+    setApkTestMsg('Checking APK link...');
+    try {
+      if (cleanUrl.startsWith('/')) {
+        const res = await fetch(cleanUrl, { method: 'HEAD' });
+        setApkTestMsg(
+          res.ok
+            ? `OK (${res.status}) — Hosted APK file is reachable!`
+            : `Failed (${res.status}) — File not found at ${cleanUrl}`
+        );
+      } else {
+        const res = await fetch('/api/check-links', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ urls: [cleanUrl] }),
+        });
+        const ct = res.headers.get('content-type') || '';
+        if (!res.ok || !ct.includes('application/json')) {
+          setApkTestMsg('URL syntax looks valid (live link probe runs after Netlify deploy).');
+        } else {
+          const data = await res.json();
+          const result = data?.results?.[cleanUrl];
+          if (result?.dead) {
+            setApkTestMsg(`Link unreachable (HTTP ${result.status || 'Error'}). Check URL!`);
+          } else if (result?.instant) {
+            setApkTestMsg('Verified Direct Download APK link (instant start)!');
+          } else if (result?.working) {
+            setApkTestMsg('Link responds OK (external download page or redirect).');
+          } else {
+            setApkTestMsg('Could not verify link response.');
+          }
+        }
+      }
+    } catch {
+      setApkTestMsg('Could not probe URL from browser.');
+    } finally {
+      setApkTesting(false);
+    }
+  };
+
+  const handleSelectApkFile = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setErrorMsg('');
+    setApkTestMsg('');
+    try {
+      await validateApkFile(file);
+      const { versionHint, appNameHint } = extractApkMetaFromFilename(file.name);
+      const formattedSize = formatApkFileSize(file.size);
+      setSelectedApkFile(file);
+      setApkUploadProgress(0);
+      setApkUploadLabel('');
+      setApkForm((prev) => {
+        const base = prev || defaultApkForm;
+        return {
+          ...base,
+          appName:
+            base.appName && base.appName !== 'FilmyHub App'
+              ? base.appName
+              : appNameHint || base.appName || 'FilmyHub App',
+          versionName:
+            versionHint && (!base.versionName || base.versionName === liveApkConfig?.versionName)
+              ? versionHint
+              : base.versionName,
+          fileSize: formattedSize || base.fileSize,
+          fileName: file.name,
+          storageProvider: '',
+          tursoApkId: '',
+          tursoChunkCount: 0,
+          chunkedTurso: false,
+        };
+      });
+      setStatusMsg(`Selected "${file.name}" (${formattedSize}). Click Upload or Update/Publish APK!`);
+    } catch (err) {
+      setSelectedApkFile(null);
+      setErrorMsg(err.message || 'Invalid APK file.');
+    }
+  };
+
+  const handleUploadSelectedApkOnly = async () => {
+    if (!selectedApkFile) return;
+    setSaving(true);
+    setErrorMsg('');
+    setApkUploadProgress(1);
+    setApkUploadLabel('Starting APK upload...');
+    try {
+      const uploaded = await uploadApkFileSmart(selectedApkFile, {
+        versionName: currentApkForm.versionName || '1.0.0',
+        mode: apkUploadMode,
+        onProgress: (pct, msg) => {
+          setApkUploadProgress(pct);
+          if (msg) setApkUploadLabel(msg);
+        },
+      });
+      setApkForm((prev) => ({
+        ...(prev || defaultApkForm),
+        apkUrl: uploaded.url,
+        fileName: uploaded.fileName || selectedApkFile.name,
+        fileSize: formatApkFileSize(selectedApkFile.size) || (prev || defaultApkForm).fileSize,
+        storageProvider: uploaded.storageProvider,
+        tursoApkId: uploaded.tursoApkId || '',
+        tursoChunkCount: Number(uploaded.tursoChunkCount || 0),
+        chunkedTurso: Boolean(uploaded.chunkedTurso),
+      }));
+      setSelectedApkFile(null);
+      setApkUploadProgress(100);
+      setApkUploadLabel(
+        `Uploaded via ${
+          uploaded.storageProvider === 'firebase_storage' ? 'Firebase Storage' : 'Turso Cloud'
+        }!`
+      );
+      setStatusMsg('APK uploaded and download URL filled — click Publish/Update Latest APK to go live!');
+    } catch (err) {
+      setErrorMsg(err.message || 'APK upload failed.');
+      setApkUploadProgress(0);
+      setApkUploadLabel('');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleBumpApkVersion = () => {
+    const nextCode = (Number(liveApkConfig?.versionCode) || 1) + 1;
+    setApkForm({
+      ...defaultApkForm,
+      versionCode: String(nextCode),
+      versionName: '',
+      apkUrl: '',
+      backupUrl: '',
+      whatsNew: '',
+      storageProvider: '',
+      fileName: '',
+      tursoApkId: '',
+      tursoChunkCount: 0,
+      chunkedTurso: false,
+    });
+    setSelectedApkFile(null);
+    setApkUploadProgress(0);
+    setApkUploadLabel('');
+    setApkTestMsg('');
+    setStatusMsg(`Ready for new APK update (Build #${nextCode}) — upload .apk or enter URL.`);
+  };
+
+  const handleSaveAppApk = async (e) => {
+    e.preventDefault();
+    if (!isSuperAdmin) return;
+    setErrorMsg('');
+    setStatusMsg('');
+
+    const cleanVersion = sanitizeText(currentApkForm.versionName, 40);
+    if (!cleanVersion) {
+      setErrorMsg('Please enter Version Name (e.g. 1.0.0).');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      let cleanApkUrl = sanitizeApkUrl(currentApkForm.apkUrl);
+      let storageMeta = {
+        storageProvider: currentApkForm.storageProvider || '',
+        fileName: currentApkForm.fileName || '',
+        tursoApkId: currentApkForm.tursoApkId || '',
+        tursoChunkCount: Number(currentApkForm.tursoChunkCount || 0),
+        chunkedTurso: Boolean(currentApkForm.chunkedTurso),
+      };
+
+      if (selectedApkFile) {
+        setApkUploadProgress(1);
+        setApkUploadLabel('Uploading APK file...');
+        const uploaded = await uploadApkFileSmart(selectedApkFile, {
+          versionName: cleanVersion,
+          mode: apkUploadMode,
+          onProgress: (pct, msg) => {
+            setApkUploadProgress(pct);
+            if (msg) setApkUploadLabel(msg);
+          },
+        });
+        cleanApkUrl = sanitizeApkUrl(uploaded.url);
+        storageMeta = {
+          storageProvider: uploaded.storageProvider,
+          fileName: uploaded.fileName || selectedApkFile.name,
+          tursoApkId: uploaded.tursoApkId || '',
+          tursoChunkCount: Number(uploaded.tursoChunkCount || 0),
+          chunkedTurso: Boolean(uploaded.chunkedTurso),
+        };
+      }
+
+      if (!cleanApkUrl) {
+        setErrorMsg('Please upload an .apk file or enter a valid APK Download URL.');
+        setSaving(false);
+        return;
+      }
+
+      const prevHistory = Array.isArray(liveApkConfig?.history) ? liveApkConfig.history : [];
+      let nextHistory = prevHistory;
+      if (
+        liveApkConfig?.apkUrl &&
+        (liveApkConfig.apkUrl !== cleanApkUrl || liveApkConfig.versionName !== cleanVersion)
+      ) {
+        const snapshot = {
+          versionName: liveApkConfig.versionName,
+          versionCode: liveApkConfig.versionCode,
+          apkUrl: liveApkConfig.apkUrl,
+          backupUrl: liveApkConfig.backupUrl || '',
+          fileSize: liveApkConfig.fileSize || '',
+          minAndroid: liveApkConfig.minAndroid || 'Android 7.0+',
+          whatsNew: liveApkConfig.whatsNew || '',
+          updatedAt: liveApkConfig.updatedAt || Date.now(),
+          storageProvider: liveApkConfig.storageProvider || '',
+          fileName: liveApkConfig.fileName || '',
+          tursoApkId: liveApkConfig.tursoApkId || '',
+          tursoChunkCount: Number(liveApkConfig.tursoChunkCount || 0),
+          chunkedTurso: Boolean(liveApkConfig.chunkedTurso),
+        };
+        nextHistory = [
+          snapshot,
+          ...prevHistory.filter(
+            (h) => !(h.versionName === snapshot.versionName && h.apkUrl === snapshot.apkUrl)
+          ),
+        ].slice(0, 5);
+      }
+
+      const payload = {
+        enabled: Boolean(currentApkForm.enabled),
+        appName: sanitizeText(currentApkForm.appName || 'FilmyHub App', 80) || 'FilmyHub App',
+        versionName: cleanVersion,
+        versionCode: Math.max(1, Number(currentApkForm.versionCode) || 1),
+        apkUrl: cleanApkUrl,
+        backupUrl: sanitizeApkUrl(currentApkForm.backupUrl),
+        fileSize: sanitizeText(
+          currentApkForm.fileSize || (selectedApkFile ? formatApkFileSize(selectedApkFile.size) : ''),
+          40
+        ),
+        minAndroid: sanitizeText(currentApkForm.minAndroid || 'Android 7.0+', 40) || 'Android 7.0+',
+        whatsNew: sanitizeText(currentApkForm.whatsNew, 1500),
+        updatedAt: Date.now(),
+        updatedBy: user.uid,
+        ...storageMeta,
+        history: nextHistory,
+      };
+
+      const { rtdbOk, tursoOk } = await saveAppApkWithFailover(payload);
+      const isUpdate = Boolean(liveApkConfig?.apkUrl);
+      await logAdminAction(
+        isUpdate ? 'Updated Latest APK' : 'Published New APK',
+        `v${payload.versionName} (#${payload.versionCode})`
+      );
+      setApkForm(null);
+      setSelectedApkFile(null);
+      setApkUploadProgress(0);
+      setApkUploadLabel('');
+      setApkTestMsg('');
+      setStatusMsg(
+        `${isUpdate ? 'Updated' : 'Published'} ${payload.appName} v${payload.versionName} (${
+          !rtdbOk ? 'Turso Failover' : tursoOk ? 'Firebase + Turso' : 'Firebase'
+        })! Users can now download the latest APK.`
+      );
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to save APK release.');
+      setApkUploadProgress(0);
+      setApkUploadLabel('');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRestoreApkVersion = async (item) => {
+    if (!isSuperAdmin || !item?.apkUrl) return;
+    if (!window.confirm(`Restore APK v${item.versionName} as the latest active download?`)) {
+      return;
+    }
+    setSaving(true);
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      const prevHistory = Array.isArray(liveApkConfig?.history) ? liveApkConfig.history : [];
+      const currentSnap = liveApkConfig?.apkUrl
+        ? {
+            versionName: liveApkConfig.versionName,
+            versionCode: liveApkConfig.versionCode,
+            apkUrl: liveApkConfig.apkUrl,
+            backupUrl: liveApkConfig.backupUrl || '',
+            fileSize: liveApkConfig.fileSize || '',
+            minAndroid: liveApkConfig.minAndroid || 'Android 7.0+',
+            whatsNew: liveApkConfig.whatsNew || '',
+            updatedAt: liveApkConfig.updatedAt || Date.now(),
+            storageProvider: liveApkConfig.storageProvider || '',
+            fileName: liveApkConfig.fileName || '',
+            tursoApkId: liveApkConfig.tursoApkId || '',
+            tursoChunkCount: Number(liveApkConfig.tursoChunkCount || 0),
+            chunkedTurso: Boolean(liveApkConfig.chunkedTurso),
+          }
+        : null;
+      const filtered = prevHistory.filter(
+        (h) => !(h.versionName === item.versionName && h.apkUrl === item.apkUrl)
+      );
+      const nextHistory = currentSnap
+        ? [currentSnap, ...filtered].slice(0, 5)
+        : filtered.slice(0, 5);
+
+      const { rtdbOk, tursoOk } = await saveAppApkWithFailover({
+        enabled: true,
+        appName: liveApkConfig?.appName || 'FilmyHub App',
+        versionName: item.versionName,
+        versionCode: Math.max(
+          Number(item.versionCode) || 1,
+          (Number(liveApkConfig?.versionCode) || 1) + 1
+        ),
+        apkUrl: item.apkUrl,
+        backupUrl: item.backupUrl || '',
+        fileSize: item.fileSize || '',
+        minAndroid: item.minAndroid || 'Android 7.0+',
+        whatsNew: item.whatsNew || '',
+        storageProvider: item.storageProvider || '',
+        fileName: item.fileName || '',
+        tursoApkId: item.tursoApkId || '',
+        tursoChunkCount: Number(item.tursoChunkCount || 0),
+        chunkedTurso: Boolean(item.chunkedTurso),
+        updatedAt: Date.now(),
+        updatedBy: user.uid,
+        history: nextHistory,
+      });
+      await logAdminAction('Restored APK Version', `v${item.versionName}`);
+      setApkForm(null);
+      setStatusMsg(
+        `Restored v${item.versionName} as latest APK (${
+          !rtdbOk ? 'Turso Failover' : tursoOk ? 'Firebase + Turso' : 'Firebase'
+        })!`
+      );
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to restore APK version.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteAppApk = async () => {
+    if (!isSuperAdmin || !liveApkConfig) return;
+    if (!window.confirm('Remove Android APK download from the site?')) return;
+    setSaving(true);
+    setErrorMsg('');
+    setStatusMsg('');
+    try {
+      await deleteAppApkWithFailover();
+      await logAdminAction('Removed Android APK', `v${liveApkConfig.versionName}`);
+      setApkForm(null);
+      setStatusMsg('Removed Android APK release from the site.');
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to delete APK.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6">
       {/* Top Admin Header */}
@@ -1658,14 +2419,51 @@ export default function AdminPage() {
               {isSuperAdmin ? 'Super Admin' : 'Sub-Admin'}
             </span>
           </div>
-          <p className="text-xs text-slate-400">
-            Signed in as {user.email} •{' '}
-            <span className={isTursoConfigured() ? 'text-emerald-400' : 'text-cyan-400'}>
-              {isTursoConfigured()
-                ? 'Turso Backup: Proxy Connected'
-                : 'Turso Backup: Server CLI Mode (npm run sync-turso)'}
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+            <span>Signed in as {user.email}</span>
+            <span>•</span>
+            <span className={tursoReady ? 'text-emerald-400' : 'text-cyan-400'}>
+              {tursoReady === null
+                ? 'Turso Edge: Checking...'
+                : tursoReady
+                ? 'Turso Edge: Connected'
+                : 'Turso Edge: CLI Mode (npm run sync-turso)'}
             </span>
-          </p>
+            <span>•</span>
+            <span
+              className={`inline-flex items-center gap-1.5 font-semibold ${
+                activeMoviesSource === 'firebase'
+                  ? 'text-emerald-400'
+                  : activeMoviesSource === 'turso'
+                  ? 'text-cyan-300'
+                  : 'text-amber-300'
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  activeMoviesSource === 'firebase'
+                    ? 'bg-emerald-400 animate-pulse'
+                    : activeMoviesSource === 'turso'
+                    ? 'bg-cyan-400 animate-pulse'
+                    : 'bg-amber-400 animate-pulse'
+                }`}
+              />
+              {activeMoviesSource === 'firebase'
+                ? 'Live Realtime (Firebase RTDB)'
+                : activeMoviesSource === 'turso'
+                ? 'Live Failover (Turso Edge)'
+                : activeMoviesSource === 'cache'
+                ? 'Instant Cache • Syncing Live...'
+                : 'Connecting Live Feed...'}
+              {lastSyncedAt > 0
+                ? ` • ${new Date(lastSyncedAt).toLocaleTimeString([], {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    second: '2-digit',
+                  })}`
+                : ''}
+            </span>
+          </div>
           <div className="flex flex-wrap gap-1.5 pt-1">
             <span className="px-2 py-0.5 rounded bg-white/5 text-[11px] text-slate-300">
               Add: {adminPermissions.canAddMovies ? 'Yes' : 'No'}
@@ -1716,17 +2514,32 @@ export default function AdminPage() {
           )}
 
           {isSuperAdmin && (
-            <button
-              type="button"
-              onClick={() => setTab('admins')}
-              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer ${
-                tab === 'admins'
-                  ? 'bg-red-600 text-white'
-                  : 'bg-white/10 text-slate-300 hover:bg-white/15'
-              }`}
-            >
-              <Users size={15} /> Manage Admins ({adminsList.length})
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => setTab('admins')}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer ${
+                  tab === 'admins'
+                    ? 'bg-red-600 text-white'
+                    : 'bg-white/10 text-slate-300 hover:bg-white/15'
+                }`}
+              >
+                <Users size={15} /> Manage Admins ({adminsList.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('apk')}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold cursor-pointer ${
+                  tab === 'apk'
+                    ? 'bg-red-600 text-white'
+                    : 'bg-white/10 text-slate-300 hover:bg-white/15'
+                }`}
+              >
+                <Smartphone size={15} />
+                Android APK
+                {liveApkConfig?.versionName ? ` (v${liveApkConfig.versionName})` : ''}
+              </button>
+            </>
           )}
 
           <button
@@ -2114,16 +2927,14 @@ export default function AdminPage() {
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
-                      disabled={saving || catalogMovies.length === 0}
+                      disabled={saving}
                       onClick={() => handleSyncCatalogToFirebase(movieCategoryFilter !== 'All')}
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
-                      title="Sync local catalog movies to Firebase RTDB"
+                      title="Lazy-load and sync local catalog movies to Firebase + Turso"
                     >
                       {movieCategoryFilter === 'All'
-                        ? `Sync Catalog (${catalogMovies.length})`
-                        : `Sync ${movieCategoryFilter} (${
-                            catalogMovies.filter((m) => m.category === movieCategoryFilter).length
-                          })`}
+                        ? 'Sync Catalog'
+                        : `Sync ${movieCategoryFilter}`}
                     </button>
                     <button
                       type="button"
@@ -2136,7 +2947,7 @@ export default function AdminPage() {
                     </button>
                     <button
                       type="button"
-                      disabled={saving || (moviesList.length === 0 && catalogMovies.length === 0)}
+                      disabled={saving}
                       onClick={handleSyncAllToTurso}
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
                     >
@@ -2144,7 +2955,7 @@ export default function AdminPage() {
                     </button>
                     <button
                       type="button"
-                      disabled={saving || catalogMovies.length === 0}
+                      disabled={saving}
                       onClick={handleSyncBothDatabases}
                       className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[11px] font-bold cursor-pointer disabled:opacity-50"
                       title="Sync catalog to both Firebase Realtime Database and Turso"
@@ -2343,17 +3154,24 @@ export default function AdminPage() {
                 )}
 
                 {filteredMovies.length === 0 ? (
-                  <p className="text-sm text-slate-400">
-                    {moviesList.length === 0
-                      ? 'No custom movies published yet. Add a movie or click Sync Catalog!'
-                      : 'No movies match your current search or category filter.'}
-                  </p>
+                  moviesList.length === 0 && !activeMoviesSource ? (
+                    <div className="py-10 flex flex-col items-center justify-center gap-2 text-sm text-slate-400">
+                      <div className="h-6 w-6 rounded-full border-2 border-red-500 border-t-transparent animate-spin" />
+                      <span>Loading live movies...</span>
+                    </div>
+                  ) : (
+                    <p className="text-sm text-slate-400">
+                      {moviesList.length === 0
+                        ? 'No custom movies published yet. Add a movie or click Sync Catalog!'
+                        : 'No movies match your current search or category filter.'}
+                    </p>
+                  )
                 ) : (
                   <div className="space-y-2.5 max-h-[68vh] overflow-y-auto pr-1">
                     {filteredMovies.slice(0, adminVisibleCount).map((m) => {
                       const canManageCategory = adminPermissions.canAccessCategory(m.category);
                       const isSelected = selectedMovieIds.includes(m.id);
-                      const hasLinks = getMovieLinkStats(m).hasWorkingLinks;
+                      const hasLinks = workingLinksSet.has(String(m.id));
                       return (
                         <div
                           key={m.id}
@@ -2544,18 +3362,18 @@ export default function AdminPage() {
       {tab === 'analytics' && (() => {
         const todayKey = getTodayKey();
         const allDates = Array.from(
-          new Set([...Object.keys(dailyStats), ...Object.keys(visitorsByDay)])
+          new Set([...Object.keys(mergedDailyStats), ...Object.keys(visitorsByDay)])
         ).sort((a, b) => b.localeCompare(a));
 
         const todayUnique = Object.keys(visitorsByDay[todayKey] || {}).length;
-        const todayViews = dailyStats[todayKey]?.pageViews || 0;
-        const todayDownloads = dailyStats[todayKey]?.downloads || 0;
+        const todayViews = mergedDailyStats[todayKey]?.pageViews || 0;
+        const todayDownloads = mergedDailyStats[todayKey]?.downloads || 0;
 
-        const totalViews = Object.values(dailyStats).reduce(
+        const totalViews = Object.values(mergedDailyStats).reduce(
           (sum, d) => sum + Number(d?.pageViews || 0),
           0
         );
-        const totalDownloads = Object.values(dailyStats).reduce(
+        const totalDownloads = Object.values(mergedDailyStats).reduce(
           (sum, d) => sum + Number(d?.downloads || 0),
           0
         );
@@ -2564,9 +3382,7 @@ export default function AdminPage() {
           0
         );
 
-        const topMovies = Object.values(movieStats).sort(
-          (a, b) => Number(b?.views || 0) - Number(a?.views || 0)
-        );
+        const topMovies = topAnalyticsMovies;
 
         const deleteDayRecord = async (dateKey) => {
           if (!isSuperAdmin) return;
@@ -2579,6 +3395,7 @@ export default function AdminPage() {
           if (!isSuperAdmin) return;
           if (!window.confirm('Delete ALL saved daily and movie analytics permanently?')) return;
           await remove(ref(rtdb, 'analytics'));
+          setTursoDailyStats({});
           setStatusMsg('All analytics history cleared.');
         };
 
@@ -2651,7 +3468,7 @@ export default function AdminPage() {
                       </thead>
                       <tbody className="divide-y divide-white/5">
                         {allDates.map((dateKey) => {
-                          const row = dailyStats[dateKey] || {};
+                          const row = mergedDailyStats[dateKey] || {};
                           const uniq = Object.keys(visitorsByDay[dateKey] || {}).length;
                           return (
                             <tr key={dateKey} className="text-slate-200">
@@ -3137,6 +3954,412 @@ export default function AdminPage() {
                 </div>
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {tab === 'apk' && isSuperAdmin && (
+        <div className="grid lg:grid-cols-[440px_1fr] gap-6 items-start">
+          {/* Add / Update APK Release Form */}
+          <form
+            onSubmit={handleSaveAppApk}
+            className="rounded-2xl bg-[#131722] border border-white/10 p-5 sm:p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-['Outfit',sans-serif] text-lg font-bold text-white flex items-center gap-2">
+                <Smartphone size={18} className="text-emerald-400" />
+                {liveApkConfig ? 'Update Latest APK' : 'Add Android APK'}
+              </h2>
+              {liveApkConfig && (
+                <button
+                  type="button"
+                  onClick={handleBumpApkVersion}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[11px] font-bold cursor-pointer"
+                >
+                  <Plus size={12} /> New Update
+                </button>
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-xs text-slate-300 font-medium">App Name *</label>
+              <input
+                type="text"
+                required
+                value={currentApkForm.appName}
+                onChange={(e) => updateApkField('appName', e.target.value)}
+                placeholder="FilmyHub App"
+                className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-sm text-white outline-none focus:border-red-500"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-xs text-slate-300 font-medium">Version Name *</label>
+                <input
+                  type="text"
+                  required
+                  value={currentApkForm.versionName}
+                  onChange={(e) => updateApkField('versionName', e.target.value)}
+                  placeholder="1.0.0"
+                  className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-sm text-white outline-none focus:border-red-500"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs text-slate-300 font-medium">Build / Version Code</label>
+                <input
+                  type="number"
+                  min="1"
+                  value={currentApkForm.versionCode}
+                  onChange={(e) => updateApkField('versionCode', e.target.value)}
+                  placeholder="1"
+                  className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-sm text-white outline-none focus:border-red-500"
+                />
+              </div>
+            </div>
+
+            {/* Upload Local .apk File Directly */}
+            <div className="rounded-xl bg-[#0b0d13] border border-dashed border-emerald-500/40 p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-emerald-300 flex items-center gap-1.5">
+                  <Upload size={14} /> Upload APK File (.apk)
+                </span>
+                <select
+                  value={apkUploadMode}
+                  onChange={(e) => setApkUploadMode(e.target.value)}
+                  aria-label="APK upload destination"
+                  className="rounded-lg bg-[#131722] border border-white/10 px-2 py-1 text-[11px] text-slate-200"
+                >
+                  <option value="auto">Auto (Firebase → Turso Free)</option>
+                  <option value="turso">Turso Free Cloud (≤ 50 MB)</option>
+                  <option value="firebase">Firebase Storage (≤ 250 MB)</option>
+                </select>
+              </div>
+
+              <input
+                ref={apkFileInputRef}
+                type="file"
+                accept=".apk,application/vnd.android.package-archive"
+                onChange={handleSelectApkFile}
+                className="hidden"
+              />
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => apkFileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  <Upload size={13} />
+                  {selectedApkFile ? 'Change .apk File' : 'Choose .apk File'}
+                </button>
+
+                {selectedApkFile && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={handleUploadSelectedApkOnly}
+                      className="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-200 text-xs font-semibold cursor-pointer disabled:opacity-50"
+                    >
+                      Upload Only
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => {
+                        setSelectedApkFile(null);
+                        setApkUploadProgress(0);
+                        setApkUploadLabel('');
+                      }}
+                      aria-label="Clear selected APK file"
+                      className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-slate-300 cursor-pointer"
+                    >
+                      <X size={13} />
+                    </button>
+                  </>
+                )}
+              </div>
+
+              {selectedApkFile && (
+                <div className="text-[11px] text-slate-300 flex items-center justify-between gap-2 bg-black/40 rounded-lg px-2.5 py-1.5">
+                  <span className="truncate font-semibold">{selectedApkFile.name}</span>
+                  <span className="text-emerald-300 shrink-0">
+                    {formatApkFileSize(selectedApkFile.size)}
+                  </span>
+                </div>
+              )}
+
+              {(apkUploadProgress > 0 || apkUploadLabel) && (
+                <div className="space-y-1">
+                  <div className="w-full h-2 rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className="h-full bg-emerald-500 transition-all duration-300"
+                      style={{ width: `${apkUploadProgress}%` }}
+                    />
+                  </div>
+                  <div className="text-[11px] text-emerald-300 flex items-center justify-between">
+                    <span>{apkUploadLabel || 'Uploading...'}</span>
+                    <span>{apkUploadProgress}%</span>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs text-slate-300 font-medium">
+                  APK Download URL {selectedApkFile ? '(Auto-filled on Upload)' : '*'}
+                </label>
+                <button
+                  type="button"
+                  disabled={apkTesting || !currentApkForm.apkUrl}
+                  onClick={handleTestApkUrl}
+                  className="px-2.5 py-0.5 rounded-md bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/40 text-cyan-300 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {apkTesting ? 'Checking...' : 'Test Link'}
+                </button>
+              </div>
+              <input
+                type="text"
+                required={!selectedApkFile}
+                value={currentApkForm.apkUrl}
+                onChange={(e) => {
+                  updateApkField('apkUrl', e.target.value);
+                  updateApkField('chunkedTurso', false);
+                  updateApkField('tursoApkId', '');
+                }}
+                placeholder="Upload .apk above OR paste direct link (https://...)"
+                className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-sm text-white outline-none focus:border-red-500"
+              />
+              {apkTestMsg && (
+                <p className="text-[11px] text-cyan-300 pt-0.5">{apkTestMsg}</p>
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-xs text-slate-300 font-medium">Backup Mirror URL (Optional)</label>
+              <input
+                type="text"
+                value={currentApkForm.backupUrl}
+                onChange={(e) => updateApkField('backupUrl', e.target.value)}
+                placeholder="https://pixeldrain.com/u/..."
+                className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-sm text-white outline-none focus:border-red-500"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-xs text-slate-300 font-medium">File Size</label>
+                <input
+                  type="text"
+                  value={currentApkForm.fileSize}
+                  onChange={(e) => updateApkField('fileSize', e.target.value)}
+                  placeholder="22.5 MB"
+                  className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-sm text-white outline-none focus:border-red-500"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-xs text-slate-300 font-medium">Min Android</label>
+                <input
+                  type="text"
+                  value={currentApkForm.minAndroid}
+                  onChange={(e) => updateApkField('minAndroid', e.target.value)}
+                  placeholder="Android 7.0+"
+                  className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-sm text-white outline-none focus:border-red-500"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-xs text-slate-300 font-medium">What&apos;s New / Release Notes</label>
+              <textarea
+                rows={3}
+                value={currentApkForm.whatsNew}
+                onChange={(e) => updateApkField('whatsNew', e.target.value)}
+                placeholder="• Faster video loading&#10;• Fixed download mirrors&#10;• Personalized Featured Hero"
+                className="w-full rounded-xl bg-[#0b0d13] border border-white/10 px-3 py-2 text-sm text-white outline-none focus:border-red-500"
+              />
+            </div>
+
+            <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={Boolean(currentApkForm.enabled)}
+                onChange={(e) => updateApkField('enabled', e.target.checked)}
+                className="rounded border-white/20"
+              />
+              Show &ldquo;Download Latest APK&rdquo; button live to users
+            </label>
+
+            <div className="rounded-xl bg-[#0b0d13] border border-white/10 p-3 text-[11px] text-slate-400 space-y-1">
+              <div className="font-semibold text-slate-200">Free APK Hosting Tip:</div>
+              <p>
+                Upload your <code>.apk</code> file to <strong>GitHub Releases</strong>,{' '}
+                <strong>Pixeldrain</strong>, <strong>Cloudflare R2</strong>, or place it in{' '}
+                <code>public/downloads/app.apk</code> and paste the link above so users download at full speed.
+              </p>
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                type="submit"
+                disabled={saving}
+                className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-sm cursor-pointer"
+              >
+                {saving
+                  ? selectedApkFile
+                    ? `Uploading & Saving (${apkUploadProgress}%)...`
+                    : 'Saving APK...'
+                  : selectedApkFile
+                  ? liveApkConfig
+                    ? 'Upload & Update Latest APK'
+                    : 'Upload & Publish APK'
+                  : liveApkConfig
+                  ? 'Update Latest APK'
+                  : 'Publish New APK'}
+              </button>
+              {(apkForm || selectedApkFile) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setApkForm(null);
+                    setSelectedApkFile(null);
+                    setApkUploadProgress(0);
+                    setApkUploadLabel('');
+                    setApkTestMsg('');
+                  }}
+                  className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 text-sm text-white cursor-pointer"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+          </form>
+
+          {/* Current Live Release + Rollback History */}
+          <div className="space-y-6">
+            <div className="rounded-2xl bg-[#131722] border border-white/10 p-5 sm:p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="font-['Outfit',sans-serif] text-lg font-bold text-white">
+                  Current Live APK Release
+                </h2>
+                <Link
+                  to="/app"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-semibold text-slate-200"
+                >
+                  Preview User Download Page <ExternalLink size={12} />
+                </Link>
+              </div>
+
+              {!liveApkConfig ? (
+                <div className="rounded-xl border border-dashed border-white/15 bg-[#0b0d13] p-8 text-center text-sm text-slate-400">
+                  No Android APK published yet. Fill out the form on the left to add your first APK release!
+                </div>
+              ) : (
+                <div className="rounded-xl bg-[#0b0d13] border border-white/10 p-4 space-y-3">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-base font-extrabold text-white">
+                          {liveApkConfig.appName}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-xs font-bold">
+                          v{liveApkConfig.versionName} (Build #{liveApkConfig.versionCode})
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                            liveApkConfig.enabled
+                              ? 'bg-cyan-500/20 text-cyan-300'
+                              : 'bg-amber-500/20 text-amber-300'
+                          }`}
+                        >
+                          {liveApkConfig.enabled ? 'Visible to Users' : 'Hidden Draft'}
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-400 mt-1 flex flex-wrap gap-3">
+                        {liveApkConfig.fileSize && <span>Size: {liveApkConfig.fileSize}</span>}
+                        <span>Min OS: {liveApkConfig.minAndroid}</span>
+                        <span>
+                          Updated:{' '}
+                          {liveApkConfig.updatedAt
+                            ? new Date(liveApkConfig.updatedAt).toLocaleString()
+                            : 'Just now'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <ApkDownloadButton
+                        apk={liveApkConfig}
+                        label="Download"
+                        iconSize={13}
+                        trackAnalytics={false}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold"
+                      />
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={handleDeleteAppApk}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-red-500/15 hover:bg-red-500/25 text-red-300 text-xs font-semibold cursor-pointer"
+                      >
+                        <Trash2 size={13} /> Delete
+                      </button>
+                    </div>
+                  </div>
+
+                  {liveApkConfig.whatsNew && (
+                    <div className="text-xs text-slate-300 whitespace-pre-line border-t border-white/10 pt-2.5">
+                      <span className="font-semibold text-white block mb-1">What&apos;s New:</span>
+                      {liveApkConfig.whatsNew}
+                    </div>
+                  )}
+
+                  <div className="text-[11px] text-slate-500 break-all border-t border-white/5 pt-2">
+                    Primary URL: {liveApkConfig.apkUrl}
+                    {liveApkConfig.backupUrl && (
+                      <div className="mt-0.5">Backup Mirror: {liveApkConfig.backupUrl}</div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {Array.isArray(liveApkConfig?.history) && liveApkConfig.history.length > 0 && (
+              <div className="rounded-2xl bg-[#131722] border border-white/10 p-5 sm:p-6 space-y-3">
+                <h3 className="font-['Outfit',sans-serif] text-base font-bold text-white flex items-center gap-2">
+                  <RotateCcw size={16} className="text-amber-400" />
+                  Previous Versions ({liveApkConfig.history.length})
+                </h3>
+                <div className="space-y-2">
+                  {liveApkConfig.history.map((item, idx) => (
+                    <div
+                      key={`${item.versionName}-${idx}`}
+                      className="rounded-xl bg-[#0b0d13] border border-white/10 p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-bold text-white">
+                          v{item.versionName} (Build #{item.versionCode})
+                          {item.fileSize ? ` • ${item.fileSize}` : ''}
+                        </div>
+                        <div className="text-[11px] text-slate-400 truncate max-w-md">
+                          {item.apkUrl}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => handleRestoreApkVersion(item)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-[11px] font-bold cursor-pointer"
+                      >
+                        <RotateCcw size={12} /> Restore
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

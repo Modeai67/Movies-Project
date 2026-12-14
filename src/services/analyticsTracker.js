@@ -1,6 +1,7 @@
 import { increment, ref, serverTimestamp, set, update } from 'firebase/database';
 import { rtdb } from '../firebase';
 import { sanitizeText } from '../utils/security';
+import { isRtdbHealthyNow, markRtdbDegraded } from './movieDataSource';
 import { syncAnalyticsToTurso } from './tursoBackup';
 
 const VISITOR_KEY = 'filmyhub_visitor_id';
@@ -57,13 +58,16 @@ function shouldTrackMovieView(movieKey) {
 }
 
 export async function trackPageView(pathname) {
-  if (!rtdb) return;
   const rawPath = String(pathname || '/').split('?')[0].split('#')[0];
   const cleanPath = (rawPath.startsWith('/') ? rawPath : `/${rawPath}`).slice(0, 120);
   if (!shouldTrackPageView(cleanPath)) return;
 
   const dateKey = getTodayKey();
   const visitorId = getVisitorId();
+
+  // Always mirror daily summary to Turso; skip Firebase cleanly when degraded/over-limit
+  syncAnalyticsToTurso(dateKey, 'pageViews');
+  if (!isRtdbHealthyNow()) return;
 
   try {
     await update(ref(rtdb, `analytics/daily/${dateKey}`), {
@@ -75,18 +79,19 @@ export async function trackPageView(pathname) {
       lastPath: cleanPath,
       lastSeen: Date.now(),
     });
-    syncAnalyticsToTurso(dateKey, 'pageViews');
   } catch {
-    syncAnalyticsToTurso(dateKey, 'pageViews');
+    markRtdbDegraded();
   }
 }
 
 export async function trackMovieView(movieId, title) {
-  if (!rtdb) return;
   const cleanId = sanitizeText(movieId, 120);
   if (!cleanId || /[.#$[\]/]/.test(cleanId)) return;
   const dateKey = getTodayKey();
   if (!shouldTrackMovieView(`${dateKey}:${cleanId}`)) return;
+
+  syncAnalyticsToTurso(dateKey, 'movieViews');
+  if (!isRtdbHealthyNow()) return;
 
   const cleanTitle = sanitizeText(title || `Movie #${cleanId}`, 200) || `Movie #${cleanId}`;
   try {
@@ -101,18 +106,19 @@ export async function trackMovieView(movieId, title) {
       views: increment(1),
       lastViewedAt: Date.now(),
     });
-    syncAnalyticsToTurso(dateKey, 'movieViews');
   } catch {
-    syncAnalyticsToTurso(dateKey, 'movieViews');
+    markRtdbDegraded();
   }
 }
 
 export async function trackMovieDownload(movieId, title) {
-  if (!rtdb) return;
   const cleanId = sanitizeText(movieId, 120);
   if (!cleanId || /[.#$[\]/]/.test(cleanId)) return;
 
   const dateKey = getTodayKey();
+  syncAnalyticsToTurso(dateKey, 'downloads');
+  if (!isRtdbHealthyNow()) return;
+
   const cleanTitle = sanitizeText(title || `Movie #${cleanId}`, 200) || `Movie #${cleanId}`;
   try {
     await update(ref(rtdb, `analytics/daily/${dateKey}`), {
@@ -126,8 +132,33 @@ export async function trackMovieDownload(movieId, title) {
       downloads: increment(1),
       lastDownloadedAt: Date.now(),
     });
-    syncAnalyticsToTurso(dateKey, 'downloads');
   } catch {
-    syncAnalyticsToTurso(dateKey, 'downloads');
+    markRtdbDegraded();
+  }
+}
+
+export async function trackApkDownload(versionName = '') {
+  const dateKey = getTodayKey();
+  syncAnalyticsToTurso(dateKey, 'downloads');
+  if (!isRtdbHealthyNow()) return;
+
+  const label = sanitizeText(
+    versionName ? `FilmyHub Android APK v${versionName}` : 'FilmyHub Android APK',
+    200
+  );
+  try {
+    await update(ref(rtdb, `analytics/daily/${dateKey}`), {
+      date: dateKey,
+      downloads: increment(1),
+      updatedAt: serverTimestamp(),
+    });
+    await update(ref(rtdb, 'analytics/movies/app_apk_latest'), {
+      id: 'app_apk_latest',
+      title: label,
+      downloads: increment(1),
+      lastDownloadedAt: Date.now(),
+    });
+  } catch {
+    markRtdbDegraded();
   }
 }

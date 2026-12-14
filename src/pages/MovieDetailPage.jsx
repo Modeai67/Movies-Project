@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
   onDisconnect,
@@ -28,12 +28,12 @@ import {
 } from 'lucide-react';
 import { DetailSkeleton } from '../components/Skeletons';
 import { useAuth } from '../context/AuthContext';
-import { findCatalogMovieById } from '../data/catalogMovies';
 import { rtdb } from '../firebase';
 import { trackMovieDownload, trackMovieView } from '../services/analyticsTracker';
+import { subscribeFastestMovieById } from '../services/movieDataSource';
 import { resolveOnlineMovieMeta } from '../services/ratingEnricher';
-import { fetchMovieDetail, fetchMovieExtrasByTitle, getImageUrl } from '../services/tmdb';
-import { fetchMovieByIdFromTurso } from '../services/tursoBackup';
+import { fetchMovieExtrasByTitle, getImageUrl } from '../services/tmdb';
+import { recordMovieInteraction } from '../services/userPreferences';
 import { fetchWikiMovieExtras, usePreferredPoster } from '../services/wikiPoster';
 import {
   isDirectDownloadUrl,
@@ -76,6 +76,7 @@ export default function MovieDetailPage() {
   const [shotFallbacks, setShotFallbacks] = useState({});
   const [lastCommentAt, setLastCommentAt] = useState(0);
   const [mirrorHealthState, setMirrorHealthState] = useState({ key: '', map: {} });
+  const recordedTasteIdRef = useRef('');
 
   useEffect(() => {
     if (!movie?.id || !Array.isArray(movie.downloads) || movie.downloads.length === 0) {
@@ -103,63 +104,36 @@ export default function MovieDetailPage() {
     setLoading(true);
     setError('');
 
-    const loadFallbackMovie = async () => {
-      try {
-        const localMatch = await findCatalogMovieById(id);
-        if (localMatch) {
-          if (!cancelled) setMovie(localMatch);
-          return;
+    const unsub = subscribeFastestMovieById(id, {
+      onMovie: (m) => {
+        if (!cancelled) {
+          setMovie(m);
+          setLoading(false);
         }
-        const tursoMovie = await fetchMovieByIdFromTurso(id).catch(() => null);
-        if (tursoMovie) {
-          if (!cancelled) setMovie(tursoMovie);
-          return;
-        }
-        const data = await fetchMovieDetail(id);
-        if (!cancelled) setMovie(data);
-      } catch (err) {
-        if (!cancelled) setError(err.message || 'Could not load movie details.');
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    };
-
-    if (!rtdb) {
-      loadFallbackMovie();
-      return () => {
-        cancelled = true;
-      };
-    }
-
-    const customRef = ref(rtdb, `custom_movies/${id}`);
-    const unsubCustom = onValue(
-      customRef,
-      async (snap) => {
-        if (snap.exists()) {
-          if (!cancelled) {
-            setMovie({ id, ...snap.val() });
-            setLoading(false);
-          }
-          return;
-        }
-        await loadFallbackMovie();
       },
-      async () => {
-        await loadFallbackMovie();
-      }
-    );
+      onError: (msg) => {
+        if (!cancelled) setError(msg);
+      },
+      onFinished: () => {
+        if (!cancelled) setLoading(false);
+      },
+    });
 
     return () => {
       cancelled = true;
-      unsubCustom();
+      unsub();
     };
   }, [id]);
 
   useEffect(() => {
     if (movie?.id) {
       trackMovieView(movie.id, movie.title);
+      if (recordedTasteIdRef.current !== String(movie.id)) {
+        recordedTasteIdRef.current = String(movie.id);
+        recordMovieInteraction(movie, 'view', user?.uid || 'guest');
+      }
     }
-  }, [movie?.id, movie?.title]);
+  }, [movie, user?.uid]);
 
   // Live comments listener
   useEffect(() => {
@@ -506,6 +480,9 @@ export default function MovieDetailPage() {
               ...list,
             ];
         localStorage.setItem('filmyhub_guest_watchlist', JSON.stringify(updated));
+        if (!inWatchlist) {
+          recordMovieInteraction(movie, 'watchlist', 'guest');
+        }
         setInWatchlist(!inWatchlist);
       } catch {
         setActionError('Could not update watchlist in browser storage.');
@@ -531,6 +508,7 @@ export default function MovieDetailPage() {
           vote_average: safeRating,
           addedAt: serverTimestamp(),
         });
+        recordMovieInteraction(movie, 'watchlist', user.uid);
       }
     } catch (err) {
       setActionError(err.message || 'Failed to update watchlist.');
@@ -827,6 +805,7 @@ export default function MovieDetailPage() {
                               return;
                             }
                             trackMovieDownload(movie.id, movie.title);
+                            recordMovieInteraction(movie, 'download', user?.uid || 'guest');
                           }}
                           className={`inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-bold transition ${btnClass}`}
                         >

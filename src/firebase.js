@@ -3,6 +3,7 @@ import { getAnalytics, isSupported } from 'firebase/analytics';
 import { initializeAppCheck, ReCaptchaV3Provider } from 'firebase/app-check';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import { getDatabase } from 'firebase/database';
+import { getStorage } from 'firebase/storage';
 
 const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY?.trim() || '',
@@ -24,6 +25,7 @@ export const isFirebaseConfigured = Boolean(
 let app = null;
 let auth = null;
 let rtdb = null;
+let storage = null;
 let googleProvider = null;
 
 if (isFirebaseConfigured) {
@@ -31,16 +33,18 @@ if (isFirebaseConfigured) {
     app = initializeApp(firebaseConfig);
     auth = getAuth(app);
     rtdb = getDatabase(app);
+    storage = firebaseConfig.storageBucket ? getStorage(app) : null;
     googleProvider = new GoogleAuthProvider();
   } catch {
     app = null;
     auth = null;
     rtdb = null;
+    storage = null;
     googleProvider = null;
   }
 }
 
-export { app, auth, googleProvider, rtdb };
+export { app, auth, googleProvider, rtdb, storage };
 
 const recaptchaSiteKey = import.meta.env.VITE_FIREBASE_RECAPTCHA_SITE_KEY?.trim() || '';
 export let appCheck = null;

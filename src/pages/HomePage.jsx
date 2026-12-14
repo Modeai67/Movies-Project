@@ -6,25 +6,36 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
-  Flame,
   LayoutGrid,
-  Play,
   RefreshCw,
-  Star,
+  Smartphone,
 } from 'lucide-react';
+import ApkDownloadButton from '../components/ApkDownloadButton';
+import FeaturedHeroCarousel from '../components/FeaturedHeroCarousel';
 import MovieCard from '../components/MovieCard';
 import { GridSkeleton, HeroSkeleton, RowSkeleton } from '../components/Skeletons';
+import { useAuth } from '../context/AuthContext';
 import { mergeWithCatalog, useCatalogMovies } from '../data/catalogMovies';
 import { mergeCategories } from '../data/categories';
 import { rtdb } from '../firebase';
+import { useLatestAppApk } from '../services/appApkService';
 import {
   buildCatalogIndex,
   fetchLiveOnlineFeeds,
   matchOnlineItemsToCatalog,
 } from '../services/liveCatalogFeeds';
+import { subscribeFastestMoviesFeed } from '../services/movieDataSource';
 import { hasTmdbKey } from '../services/tmdb';
-import { fetchMoviesFromTurso } from '../services/tursoBackup';
-import { usePreferredPoster } from '../services/wikiPoster';
+import {
+  recordCategoryInterest,
+  recordMovieInteraction,
+  resetUserInterests,
+  selectPersonalizedHeroSlides,
+  summarizeUserTopTaste,
+  togglePreferredCategory,
+  togglePreferredGenre,
+  useUserInterests,
+} from '../services/userPreferences';
 
 const PAGE_SIZE = 20;
 
@@ -102,6 +113,13 @@ function MovieRow({ title, movies, loading, onViewAll }) {
 }
 
 export default function HomePage() {
+  const { user } = useAuth();
+  const userUid = user?.uid || 'guest';
+  const latestApk = useLatestAppApk();
+  const hasLiveApk = Boolean(latestApk && latestApk.enabled !== false && latestApk.apkUrl);
+  const interests = useUserInterests(userUid);
+  const tasteSummary = useMemo(() => summarizeUserTopTaste(interests), [interests]);
+
   const [selectedCategory, setSelectedCategory] = useState('All');
   const [sortBy, setSortBy] = useState('latest');
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
@@ -139,42 +157,10 @@ export default function HomePage() {
   }, []);
 
   useEffect(() => {
-    if (!rtdb) return undefined;
-    let firebaseResponded = false;
-    const fallbackTimer = setTimeout(async () => {
-      if (!firebaseResponded) {
-        const tursoList = await fetchMoviesFromTurso().catch(() => []);
-        if (tursoList.length > 0) setRemoteMovies(tursoList);
-      }
-    }, 3500);
-
-    const unsub = onValue(
-      ref(rtdb, 'custom_movies'),
-      async (snap) => {
-        firebaseResponded = true;
-        clearTimeout(fallbackTimer);
-        const data = snap.val() || {};
-        const list = Object.entries(data)
-          .map(([id, val]) => ({ id, ...val }))
-          .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-        if (list.length > 0) {
-          setRemoteMovies(list);
-        } else {
-          const tursoList = await fetchMoviesFromTurso().catch(() => []);
-          if (tursoList.length > 0) setRemoteMovies(tursoList);
-        }
-      },
-      async () => {
-        firebaseResponded = true;
-        clearTimeout(fallbackTimer);
-        const tursoList = await fetchMoviesFromTurso().catch(() => []);
-        if (tursoList.length > 0) setRemoteMovies(tursoList);
-      }
-    );
-    return () => {
-      clearTimeout(fallbackTimer);
-      unsub();
-    };
+    return subscribeFastestMoviesFeed({
+      includeDrafts: false,
+      onMovies: (list) => setRemoteMovies(list),
+    });
   }, []);
 
   const customMovies = useMemo(
@@ -214,14 +200,19 @@ export default function HomePage() {
     };
   }, []);
 
+  const dbCategories = useMemo(
+    () => mergeCategories(customCategories),
+    [customCategories]
+  );
+
   const categoryTabs = useMemo(
     () => [
       'All',
       'Trending Now',
       'Popular Movies',
-      ...mergeCategories(customCategories),
+      ...dbCategories,
     ],
-    [customCategories]
+    [dbCategories]
   );
 
   const publishedCatalog = useMemo(
@@ -287,13 +278,15 @@ export default function HomePage() {
     );
   }, [selectedCategory, sortedCustom, trending, popular, sortBy]);
 
-  const heroMovie =
-    sortedCustom.find((m) => m.featured) || trending[0] || sortedCustom[0];
-  const { url: heroBackdrop, handleError: handleHeroBackdropError } = usePreferredPoster(
-    heroMovie?.title || '',
-    heroMovie?.release_date?.slice(0, 4) || (heroMovie?.year ? String(heroMovie.year) : ''),
-    heroMovie?.backdrop_path || '',
-    'w1280'
+  const heroSlides = useMemo(
+    () =>
+      selectPersonalizedHeroSlides({
+        catalogMovies: publishedCatalog,
+        trendingMovies: trending,
+        interests,
+        maxSlides: 8,
+      }),
+    [publishedCatalog, trending, interests]
   );
 
   const visibleLatest = sortedCustom.slice(0, visibleCount);
@@ -311,6 +304,7 @@ export default function HomePage() {
               onClick={() => {
                 setSelectedCategory(cat);
                 setVisibleCount(PAGE_SIZE);
+                recordCategoryInterest(cat, 2, userUid);
               }}
               className={`whitespace-nowrap px-4 py-2 rounded-full text-xs sm:text-sm font-semibold transition cursor-pointer shrink-0 ${
                 selectedCategory === cat
@@ -424,59 +418,59 @@ export default function HomePage() {
         </section>
       ) : (
         <>
-          {loading && !heroMovie ? (
+          {loading && heroSlides.length === 0 ? (
             <HeroSkeleton />
-          ) : heroMovie ? (
-            <section className="relative rounded-2xl overflow-hidden border border-white/10 min-h-[300px] sm:min-h-[440px] flex items-end bg-slate-950 shadow-2xl">
-              {heroBackdrop && (
-                <img
-                  src={heroBackdrop}
-                  alt={heroMovie.title}
-                  onError={handleHeroBackdropError}
-                  className="absolute inset-0 w-full h-full object-cover"
-                />
-              )}
-              <div className="absolute inset-0 bg-gradient-to-t from-[#0b0d13] via-[#0b0d13]/75 to-black/20" />
-              <div className="absolute inset-0 bg-gradient-to-r from-[#0b0d13]/90 via-[#0b0d13]/40 to-transparent" />
-              <div className="relative z-10 p-5 sm:p-10 max-w-2xl space-y-3">
-                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-red-600/25 border border-red-500/40 text-red-300 text-[11px] sm:text-xs font-bold uppercase tracking-wider">
-                  <Flame size={12} /> Featured Release
+          ) : heroSlides.length > 0 ? (
+            <FeaturedHeroCarousel
+              slides={heroSlides}
+              availableCategories={dbCategories}
+              interests={interests}
+              tasteSummary={tasteSummary}
+              onToggleCategory={(c) => togglePreferredCategory(c, userUid)}
+              onToggleGenre={(g) => togglePreferredGenre(g, userUid)}
+              onResetInterests={() => resetUserInterests(userUid)}
+              onSelectMovieClick={(m) => recordMovieInteraction(m, 'click', userUid)}
+            />
+          ) : null}
+
+          {hasLiveApk && (
+            <div className="rounded-2xl bg-gradient-to-r from-emerald-950/70 via-[#121826] to-[#131722] border border-emerald-500/30 p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-3 min-w-0">
+                <span className="w-11 h-11 rounded-xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 grid place-items-center shrink-0">
+                  <Smartphone size={22} />
                 </span>
-                <h1 className="font-['Outfit',sans-serif] text-2xl sm:text-5xl font-extrabold text-white leading-tight">
-                  {heroMovie.title}
-                </h1>
-                <div className="flex flex-wrap items-center gap-2.5 text-xs sm:text-sm text-slate-200">
-                  {Number(heroMovie.vote_average) > 0 && (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-black/50 border border-white/15 text-amber-400 font-bold">
-                      <Star size={13} fill="currentColor" />
-                      {Number(heroMovie.vote_average).toFixed(1)}
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-['Outfit',sans-serif] text-sm sm:text-base font-extrabold text-white">
+                      {latestApk.appName}
                     </span>
-                  )}
-                  <span>{heroMovie.release_date?.slice(0, 4) || heroMovie.year}</span>
-                  {heroMovie.category && (
-                    <span className="px-2 py-0.5 rounded bg-white/10 text-xs">{heroMovie.category}</span>
-                  )}
-                  {heroMovie.audio && (
-                    <span className="px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 text-xs">
-                      {heroMovie.audio}
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[11px] font-bold">
+                      Latest v{latestApk.versionName}
                     </span>
-                  )}
-                </div>
-                <p className="text-slate-300 text-xs sm:text-base line-clamp-2 sm:line-clamp-3">
-                  {heroMovie.overview}
-                </p>
-                <div className="pt-1 flex flex-wrap gap-3">
-                  <Link
-                    to={`/movie/${heroMovie.id}`}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs sm:text-sm transition shadow-lg shadow-red-600/30"
-                  >
-                    <Play size={15} fill="currentColor" />
-                    Watch &amp; Download
-                  </Link>
+                  </div>
+                  <p className="text-xs text-slate-300 truncate">
+                    Official Android APK
+                    {latestApk.fileSize ? ` • ${latestApk.fileSize}` : ''}
+                    {latestApk.minAndroid ? ` • ${latestApk.minAndroid}` : ''}
+                  </p>
                 </div>
               </div>
-            </section>
-          ) : null}
+              <div className="flex items-center gap-2">
+                <ApkDownloadButton
+                  apk={latestApk}
+                  label="Download Latest APK"
+                  iconSize={15}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-bold shadow-lg shadow-emerald-600/25 transition"
+                />
+                <Link
+                  to="/app"
+                  className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-xs sm:text-sm font-semibold text-slate-200 transition"
+                >
+                  Details
+                </Link>
+              </div>
+            </div>
+          )}
 
           {sortedCustom.length > 0 && (
             <section className="space-y-4">
