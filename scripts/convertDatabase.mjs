@@ -2,16 +2,44 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { enrichMoviesWithRatings } from '../src/services/ratingEnricher.js';
-import { convertRawItem, deduplicateMovies } from '../src/utils/catalogConverter.js';
+import {
+  convertRawItem,
+  deduplicateMovies,
+  movieIdentityKey,
+} from '../src/utils/catalogConverter.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(__dirname, '..');
 const defaultInputPath = path.resolve(projectRoot, '..', 'database.json');
 const outputPath = path.resolve(projectRoot, 'src', 'data', 'catalogMovies.json');
 
+function looseTitleYearKey(movie = {}) {
+  const cat = String(movie.category || '').trim().toLowerCase();
+  const title = String(movie.title || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+  const year = String(movie.year || movie.release_date?.slice(0, 4) || '');
+  return `${cat}__${title}__${year}`;
+}
+
+function carryEnrichedFields(target, source) {
+  if (!source) return target;
+  const merged = { ...target };
+  if (!(Number(merged.vote_average) > 0) && Number(source.vote_average) > 0) {
+    merged.vote_average = source.vote_average;
+    if (source.ratingSource) merged.ratingSource = source.ratingSource;
+    if (source.vote_count) merged.vote_count = source.vote_count;
+  }
+  if (!merged.imdb_id && source.imdb_id) merged.imdb_id = source.imdb_id;
+  if (!merged.trailerUrl && source.trailerUrl) merged.trailerUrl = source.trailerUrl;
+  if (!merged.featured && source.featured) merged.featured = true;
+  return merged;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const replaceMode = args.includes('--replace');
+  const replaceCategoryMode = args.includes('--replace-category');
   const skipRatings = args.includes('--skip-ratings');
   const fileArg = args.find((a) => !a.startsWith('--'));
   const inputPath = fileArg ? path.resolve(fileArg) : defaultInputPath;
@@ -31,7 +59,39 @@ async function main() {
   );
 
   let finalList = converted;
-  if (!replaceMode && fs.existsSync(outputPath)) {
+  if (replaceCategoryMode && fs.existsSync(outputPath)) {
+    const existing = JSON.parse(fs.readFileSync(outputPath, 'utf8'));
+    const targetCategories = new Set(converted.map((m) => m.category).filter(Boolean));
+    const oldTargetItems = Array.isArray(existing)
+      ? existing.filter((m) => targetCategories.has(m.category))
+      : [];
+    const otherCategoryItems = Array.isArray(existing)
+      ? existing.filter((m) => !targetCategories.has(m.category))
+      : [];
+
+    const byExactKey = new Map();
+    const byLooseKey = new Map();
+    for (const oldItem of oldTargetItems) {
+      byExactKey.set(movieIdentityKey(oldItem), oldItem);
+      const lk = looseTitleYearKey(oldItem);
+      if (!byLooseKey.has(lk) || Number(oldItem.vote_average) > 0) {
+        byLooseKey.set(lk, oldItem);
+      }
+    }
+
+    const enrichedConverted = deduplicateMovies(converted).map((item) => {
+      const match =
+        byExactKey.get(movieIdentityKey(item)) || byLooseKey.get(looseTitleYearKey(item));
+      return carryEnrichedFields(item, match);
+    });
+
+    finalList = [...enrichedConverted, ...otherCategoryItems].sort(
+      (a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0)
+    );
+    console.log(
+      `Category replace [${[...targetCategories].join(', ')}]: removed ${oldTargetItems.length} old entries -> ${enrichedConverted.length} new entries (kept ${otherCategoryItems.length} items in other categories).`
+    );
+  } else if (!replaceMode && fs.existsSync(outputPath)) {
     try {
       const existing = JSON.parse(fs.readFileSync(outputPath, 'utf8'));
       if (Array.isArray(existing)) {

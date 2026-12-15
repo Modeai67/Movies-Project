@@ -343,6 +343,7 @@ export default function AdminPage() {
   const [selectedMovieIds, setSelectedMovieIds] = useState([]);
   const [bulkMoveCategory, setBulkMoveCategory] = useState('');
   const [importCategory, setImportCategory] = useState('');
+  const [importReplaceCategory, setImportReplaceCategory] = useState(false);
   const [adminSearch, setAdminSearch] = useState('');
   const [logSearch, setLogSearch] = useState('');
   const fileInputRef = useRef(null);
@@ -1277,10 +1278,18 @@ export default function AdminPage() {
     }
   };
 
-  const writeMoviesBatchToFirebase = async (moviesArray, actionLabel) => {
+  const writeMoviesBatchToFirebase = async (
+    moviesArray,
+    actionLabel,
+    { replaceCategories = false } = {}
+  ) => {
     const now = Date.now();
     const actor = user.uid;
     const uniqueIncoming = deduplicateMovies(moviesArray);
+    const incomingIds = new Set(uniqueIncoming.map((m) => String(m.id)));
+    const incomingCategories = new Set(
+      uniqueIncoming.map((m) => String(m.category || '').trim()).filter(Boolean)
+    );
 
     const existingById = new Map(moviesList.map((m) => [String(m.id), m]));
     const existingByKey = new Map();
@@ -1376,6 +1385,22 @@ export default function AdminPage() {
         updatedBy: actor,
         updatedAt: Math.max(Number(incoming.updatedAt || 0), now),
       });
+    }
+
+    if (replaceCategories && (adminPermissions.canDeleteMovies || isSuperAdmin)) {
+      const staleSet = new Set(staleIdsToDelete);
+      for (const existingMovie of moviesList) {
+        const existingId = String(existingMovie.id);
+        if (
+          incomingCategories.has(String(existingMovie.category || '').trim()) &&
+          !incomingIds.has(existingId) &&
+          !staleSet.has(existingId) &&
+          adminPermissions.canAccessCategory(existingMovie.category)
+        ) {
+          staleSet.add(existingId);
+          staleIdsToDelete.push(existingId);
+        }
+      }
     }
 
     let autoRatedCount = 0;
@@ -1607,11 +1632,35 @@ export default function AdminPage() {
         setStatusMsg('');
         return;
       }
+
+      let replaceCategoryFlag = false;
+      if (
+        categoryOnly &&
+        movieCategoryFilter !== 'All' &&
+        (adminPermissions.canDeleteMovies || isSuperAdmin)
+      ) {
+        const targetIds = new Set(targetMovies.map((m) => String(m.id)));
+        const obsoleteCount = moviesList.filter(
+          (m) => m.category === movieCategoryFilter && !targetIds.has(String(m.id))
+        ).length;
+        if (obsoleteCount > 0) {
+          const ok = window.confirm(
+            `Found ${obsoleteCount} old item(s) in "${movieCategoryFilter}" not in the updated catalog. Replace "${movieCategoryFilter}" completely (sync ${targetMovies.length} updated & remove ${obsoleteCount} old)?`
+          );
+          if (!ok) {
+            setStatusMsg('');
+            return;
+          }
+          replaceCategoryFlag = true;
+        }
+      }
+
       const summary = await writeMoviesBatchToFirebase(
         targetMovies,
         categoryOnly && movieCategoryFilter !== 'All'
           ? `Synced ${movieCategoryFilter} Catalog to Firebase`
-          : 'Synced Local Catalog to Firebase'
+          : 'Synced Local Catalog to Firebase',
+        { replaceCategories: replaceCategoryFlag }
       );
       const targetDesc = summary.rtdbFailed
         ? 'Turso Failover'
@@ -1621,7 +1670,7 @@ export default function AdminPage() {
       setStatusMsg(
         `${targetDesc} Sync Complete: ${summary.addedCount} added, ${summary.updatedCount} updated, ${summary.skippedCount} already up-to-date${
           summary.autoRatedCount > 0 ? `, ${summary.autoRatedCount} auto-rated` : ''
-        }${summary.cleanedCount > 0 ? `, ${summary.cleanedCount} old duplicates replaced` : ''}!`
+        }${summary.cleanedCount > 0 ? `, ${summary.cleanedCount} old items replaced` : ''}!`
       );
     } catch (err) {
       setErrorMsg(err.message || 'Failed to sync catalog to Firebase.');
@@ -1636,6 +1685,10 @@ export default function AdminPage() {
     if (!file) return;
     if (!adminPermissions.canAddMovies && !isSuperAdmin) {
       setErrorMsg('You do not have permission to import movies.');
+      return;
+    }
+    if (importReplaceCategory && !adminPermissions.canDeleteMovies && !isSuperAdmin) {
+      setErrorMsg('You do not have delete permission to replace an entire category.');
       return;
     }
     setSaving(true);
@@ -1655,14 +1708,25 @@ export default function AdminPage() {
         setSaving(false);
         return;
       }
+      if (importReplaceCategory) {
+        const targetCats = [...new Set(allowedMovies.map((m) => m.category))];
+        const ok = window.confirm(
+          `Replace ALL old movies in [${targetCats.join(', ')}] with the ${allowedMovies.length} movies from "${sanitizeText(file.name, 80)}"? Old items in that category not in this file will be removed.`
+        );
+        if (!ok) {
+          setSaving(false);
+          return;
+        }
+      }
       const summary = await writeMoviesBatchToFirebase(
         allowedMovies,
-        `Imported JSON (${sanitizeText(file.name, 80)})`
+        `Imported JSON (${sanitizeText(file.name, 80)})`,
+        { replaceCategories: importReplaceCategory }
       );
       setStatusMsg(
         `Imported "${sanitizeText(file.name, 80)}": ${summary.addedCount} new added, ${summary.updatedCount} updated, ${summary.skippedCount} skipped${
           summary.autoRatedCount > 0 ? `, ${summary.autoRatedCount} auto-rated` : ''
-        }${summary.cleanedCount > 0 ? `, ${summary.cleanedCount} old duplicates cleaned` : ''}!`
+        }${summary.cleanedCount > 0 ? `, ${summary.cleanedCount} old items replaced` : ''}!`
       );
     } catch (err) {
       setErrorMsg(err.message || 'Failed to import JSON file.');
@@ -3337,6 +3401,17 @@ export default function AdminPage() {
                           </option>
                         ))}
                       </select>
+                      {(adminPermissions.canDeleteMovies || isSuperAdmin) && (
+                        <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={importReplaceCategory}
+                            onChange={(e) => setImportReplaceCategory(e.target.checked)}
+                            className="w-3.5 h-3.5 accent-amber-500"
+                          />
+                          Replace category (remove old)
+                        </label>
+                      )}
                     </div>
                     <div>
                       <input

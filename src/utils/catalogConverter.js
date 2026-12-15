@@ -127,7 +127,7 @@ export function convertRawItem(item, index, exportedMs, categoryName) {
     .filter(Boolean)
     .map((name, idx) => ({ id: idx + 1, name }));
 
-  const castNames = String(meta.Starcast || '')
+  const castNames = String(meta.Starcast || meta.Stars || '')
     .split(',')
     .map((c) => c.trim())
     .filter(Boolean);
@@ -136,7 +136,7 @@ export function convertRawItem(item, index, exportedMs, categoryName) {
   const screenshots = String(meta.Screenshots || '')
     .split('|')
     .map((s) => sanitizeHttpUrl(s))
-    .filter((u) => u && /\/ss_\d+/i.test(u));
+    .filter((u) => u && (/\/ss_\d+/i.test(u) || /\/screenshot/i.test(u)));
 
   return {
     id: sanitizeText(`ff_${item.id}`, 120),

@@ -16,6 +16,8 @@ async function main() {
   const forceAll = process.argv.includes('--force');
   const skipArg = process.argv.find((a) => a.startsWith('--skip='));
   const skipUnrated = skipArg ? Math.max(0, Number(skipArg.split('=')[1]) || 0) : 0;
+  const catArg = process.argv.find((a) => a.startsWith('--category='));
+  const categoryFilter = catArg ? catArg.slice('--category='.length).trim() : '';
   const rawMovies = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
   const workingList = forceAll
     ? rawMovies.map((m) => ({ ...m, vote_average: 0 }))
@@ -23,16 +25,24 @@ async function main() {
 
   const missingIndices = [];
   for (let i = 0; i < workingList.length; i++) {
-    if (!(Number(workingList[i].vote_average) > 0)) missingIndices.push(i);
+    if (
+      !(Number(workingList[i].vote_average) > 0) &&
+      (!categoryFilter || workingList[i].category === categoryFilter)
+    ) {
+      missingIndices.push(i);
+    }
   }
   const missingCount = missingIndices.length;
 
   let processList = workingList;
-  if (!forceAll && skipUnrated > 0 && skipUnrated < missingCount) {
+  if (!forceAll && (categoryFilter || (skipUnrated > 0 && skipUnrated < missingCount))) {
     // Temporarily mark skipped unrated items with 99 so enrichMoviesWithRatings skips them cleanly
     processList = workingList.map((m) => ({ ...m }));
-    for (let k = 0; k < skipUnrated; k++) {
-      processList[missingIndices[k]].vote_average = 99;
+    const keepSet = new Set(missingIndices.slice(skipUnrated));
+    for (let i = 0; i < processList.length; i++) {
+      if (!(Number(processList[i].vote_average) > 0) && !keepSet.has(i)) {
+        processList[i].vote_average = 99;
+      }
     }
   }
 

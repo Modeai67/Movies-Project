@@ -41,10 +41,35 @@ async function main() {
     process.exit(1);
   }
 
+  const args = process.argv.slice(2);
+  const replaceCategory = args.includes('--replace-category');
+  const catArg = args.find((a) => a.startsWith('--category='));
+  const categoryFilter = catArg ? catArg.slice('--category='.length).trim() : '';
+
   const movies = JSON.parse(fs.readFileSync(catalogPath, 'utf8'));
-  const valid = Array.isArray(movies) ? movies.filter((m) => m?.id && m?.title) : [];
+  const valid = Array.isArray(movies)
+    ? movies.filter(
+        (m) => m?.id && m?.title && (!categoryFilter || m.category === categoryFilter)
+      )
+    : [];
 
   await ensureTursoServerSchema(process.env);
+  if (replaceCategory) {
+    const categoriesToClear = categoryFilter
+      ? [categoryFilter]
+      : [...new Set(valid.map((m) => m.category).filter(Boolean))];
+    if (categoriesToClear.length > 0) {
+      await tursoExecuteServer(
+        categoriesToClear.map((cat) => ({
+          sql: 'DELETE FROM custom_movies WHERE category = ?',
+          args: [cat],
+        })),
+        process.env
+      );
+      console.log(`Cleared old Turso entries for categories: ${categoriesToClear.join(', ')}`);
+    }
+  }
+
   const batchSize = 50;
   for (let i = 0; i < valid.length; i += batchSize) {
     const chunk = valid.slice(i, i + batchSize);
@@ -54,7 +79,9 @@ async function main() {
       console.log(`Turso server sync: ${done} / ${valid.length}`);
     }
   }
-  console.log(`Done syncing ${valid.length} movies securely from server CLI to Turso.`);
+  console.log(
+    `Done syncing ${valid.length} movies${categoryFilter ? ` (${categoryFilter})` : ''} securely from server CLI to Turso.`
+  );
 }
 
 main();
