@@ -1312,27 +1312,11 @@ export default function AdminPage() {
       });
     };
 
-    // Fast targeted RTDB check for small/category batches (~200KB vs 18MB full catalog)
-    if (targetMovies.length > 0 && targetMovies.length <= 250) {
+    // Fast targeted RTDB check for single-category / small batches (~300KB vs 18MB full catalog)
+    if (targetMovies.length > 0 && (targetMovies.length <= 250 || (categoryFilter !== 'All' && targetMovies.length <= 2000))) {
       try {
-        setStatusMsg(`Checking ${targetMovies.length} item(s) against Firebase RTDB...`);
-        const foundList = [];
-        const batchSize = 25;
-        for (let i = 0; i < targetMovies.length; i += batchSize) {
-          const batch = targetMovies.slice(i, i + batchSize);
-          const snaps = await withRaceTimeout(
-            Promise.all(batch.map((m) => get(ref(rtdb, `custom_movies/${m.id}`)))),
-            12000,
-            'Firebase RTDB item check timed out'
-          );
-          snaps.forEach((snap, idx) => {
-            const val = snap.val();
-            if (val) foundList.push({ id: String(batch[idx].id), ...val });
-          });
-        }
-
-        // Optionally detect obsolete keys in this category without downloading all 4,700 docs
-        if (categoryFilter && categoryFilter !== 'All') {
+        let shallowKeys = null;
+        if (targetMovies.length > 250 || (categoryFilter && categoryFilter !== 'All')) {
           try {
             const dbUrl = String(rtdb.app?.options?.databaseURL || '')
               .trim()
@@ -1348,7 +1332,7 @@ export default function AdminPage() {
                     .catch(() => '')
                 : '';
               const ctrl = new AbortController();
-              const sTimer = setTimeout(() => ctrl.abort(), 16000);
+              const sTimer = setTimeout(() => ctrl.abort(), 18000);
               const shallowUrl = `${dbUrl}/custom_movies.json?shallow=true${
                 idToken ? `&auth=${encodeURIComponent(idToken)}` : ''
               }`;
@@ -1356,39 +1340,65 @@ export default function AdminPage() {
                 signal: ctrl.signal,
                 headers: acToken ? { 'X-Firebase-AppCheck': acToken } : {},
               }).finally(() => clearTimeout(sTimer));
-
               if (res.ok) {
-                const shallowKeys = Object.keys((await res.json()) || {});
-                const incomingIds = new Set(targetMovies.map((m) => String(m.id)));
-                const otherCatIds = new Set(
-                  catalogMovies
-                    .filter((m) => m.category && m.category !== categoryFilter)
-                    .map((m) => String(m.id))
-                );
-                const candidateKeys = shallowKeys
-                  .filter((k) => !incomingIds.has(k) && !otherCatIds.has(k))
-                  .slice(0, 600);
-
-                const catBatchSize = 30;
-                for (let i = 0; i < candidateKeys.length; i += catBatchSize) {
-                  const kBatch = candidateKeys.slice(i, i + catBatchSize);
-                  const catSnaps = await withRaceTimeout(
-                    Promise.all(
-                      kBatch.map((k) => get(ref(rtdb, `custom_movies/${k}/category`)))
-                    ),
-                    10000,
-                    'Firebase category scan timed out'
-                  );
-                  catSnaps.forEach((snap, idx) => {
-                    if (snap.val() === categoryFilter) {
-                      foundList.push({ id: kBatch[idx], category: categoryFilter });
-                    }
-                  });
-                }
+                shallowKeys = Object.keys((await res.json()) || {});
               }
             }
           } catch {
-            // Non-fatal: still sync target items even if shallow obsolete scan was skipped
+            // Fall back to direct per-ID reads if shallow scan fails on small batches
+          }
+        }
+
+        const shallowSet = shallowKeys ? new Set(shallowKeys) : null;
+        const itemsToInspect = shallowSet
+          ? targetMovies.filter((m) => shallowSet.has(String(m.id)))
+          : targetMovies;
+
+        const foundList = [];
+        if (itemsToInspect.length > 0) {
+          setStatusMsg(`Checking ${itemsToInspect.length} existing item(s) in Firebase RTDB...`);
+          const batchSize = 35;
+          for (let i = 0; i < itemsToInspect.length; i += batchSize) {
+            const batch = itemsToInspect.slice(i, i + batchSize);
+            const snaps = await withRaceTimeout(
+              Promise.all(batch.map((m) => get(ref(rtdb, `custom_movies/${m.id}`)))),
+              12000,
+              'Firebase RTDB item check timed out'
+            );
+            snaps.forEach((snap, idx) => {
+              const val = snap.val();
+              if (val) foundList.push({ id: String(batch[idx].id), ...val });
+            });
+          }
+        }
+
+        if (shallowKeys && categoryFilter && categoryFilter !== 'All') {
+          const incomingIds = new Set(targetMovies.map((m) => String(m.id)));
+          const otherCatIds = new Set(
+            catalogMovies
+              .filter((m) => m.category && m.category !== categoryFilter)
+              .map((m) => String(m.id))
+          );
+          const candidateKeys = shallowKeys
+            .filter((k) => !incomingIds.has(k) && !otherCatIds.has(k))
+            .slice(0, 1500);
+
+          const catBatchSize = 50;
+          for (let i = 0; i < candidateKeys.length; i += catBatchSize) {
+            const kBatch = candidateKeys.slice(i, i + catBatchSize);
+            const catSnaps = await withRaceTimeout(
+              Promise.all(
+                kBatch.map((k) => get(ref(rtdb, `custom_movies/${k}/category`)))
+              ),
+              10000,
+              'Firebase category scan timed out'
+            ).catch(() => null);
+            if (!catSnaps) break;
+            catSnaps.forEach((snap, idx) => {
+              if (snap.val() === categoryFilter) {
+                foundList.push({ id: kBatch[idx], category: categoryFilter });
+              }
+            });
           }
         }
 
