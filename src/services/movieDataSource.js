@@ -32,6 +32,7 @@ export function subscribeFastestMoviesFeed({
   cacheKey = '',
   onMovies,
   onSourceChange,
+  onFirebaseMovies,
 }) {
   let active = true;
   let winnerSource = null;
@@ -151,6 +152,8 @@ export function subscribeFastestMoviesFeed({
         const list = Object.entries(data)
           .map(([id, val]) => ({ id, ...val }))
           .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
+        onFirebaseMovies?.(list);
 
         if (list.length > 0) {
           applyMovies(list, 'firebase', true);

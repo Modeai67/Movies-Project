@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, Navigate, useLocation } from 'react-router-dom';
 import {
+  get,
   limitToLast,
   onValue,
   orderByKey,
@@ -69,6 +70,7 @@ import {
   validateApkFile,
 } from '../services/appApkService';
 import {
+  clearRtdbDegraded,
   isRtdbHealthyNow,
   markRtdbDegraded,
   subscribeFastestMoviesFeed,
@@ -347,6 +349,7 @@ export default function AdminPage() {
   const [adminSearch, setAdminSearch] = useState('');
   const [logSearch, setLogSearch] = useState('');
   const fileInputRef = useRef(null);
+  const firebaseMoviesRef = useRef(null);
 
   useEffect(() => {
     if (!rtdb) return undefined;
@@ -387,6 +390,9 @@ export default function AdminPage() {
       onMovies: (list) => {
         setMoviesList(list);
         setLastSyncedAt(Date.now());
+      },
+      onFirebaseMovies: (list) => {
+        firebaseMoviesRef.current = list;
       },
       onSourceChange: (src) => setActiveMoviesSource(src),
     });
@@ -1278,10 +1284,48 @@ export default function AdminPage() {
     }
   };
 
+  const resolveFirebaseBaselineMovies = async () => {
+    if (Array.isArray(firebaseMoviesRef.current)) {
+      clearRtdbDegraded();
+      return { list: firebaseMoviesRef.current, rtdbReachable: true, rtdbError: '' };
+    }
+    if (!rtdb) {
+      return {
+        list: null,
+        rtdbReachable: false,
+        rtdbError: 'Firebase RTDB not configured',
+      };
+    }
+    let timerId = null;
+    try {
+      const timeoutPromise = new Promise((_, reject) => {
+        timerId = setTimeout(
+          () => reject(new Error('Firebase RTDB read timed out')),
+          7000
+        );
+      });
+      const snap = await Promise.race([get(ref(rtdb, 'custom_movies')), timeoutPromise]);
+      const data = snap.val() || {};
+      const list = Object.entries(data).map(([id, val]) => ({ id, ...val }));
+      clearRtdbDegraded();
+      firebaseMoviesRef.current = list;
+      return { list, rtdbReachable: true, rtdbError: '' };
+    } catch (err) {
+      markRtdbDegraded();
+      return {
+        list: null,
+        rtdbReachable: false,
+        rtdbError: err?.message || 'Firebase RTDB unreachable',
+      };
+    } finally {
+      if (timerId) clearTimeout(timerId);
+    }
+  };
+
   const writeMoviesBatchToFirebase = async (
     moviesArray,
     actionLabel,
-    { replaceCategories = false } = {}
+    { replaceCategories = false, fbState: providedFbState = null } = {}
   ) => {
     const now = Date.now();
     const actor = user.uid;
@@ -1291,13 +1335,24 @@ export default function AdminPage() {
       uniqueIncoming.map((m) => String(m.category || '').trim()).filter(Boolean)
     );
 
-    const existingById = new Map(moviesList.map((m) => [String(m.id), m]));
+    const fbState = providedFbState || (await resolveFirebaseBaselineMovies());
+    const compareMovies =
+      fbState.rtdbReachable && Array.isArray(fbState.list) ? fbState.list : moviesList;
+
+    const existingById = new Map(compareMovies.map((m) => [String(m.id), m]));
     const existingByKey = new Map();
-    for (const m of moviesList) {
+    for (const m of compareMovies) {
       const k = movieIdentityKey(m);
       const existing = existingByKey.get(k);
       if (!existing || scoreMovieForKeep(m) > scoreMovieForKeep(existing)) {
         existingByKey.set(k, m);
+      }
+    }
+
+    const tursoMetaByKey = new Map();
+    for (const m of moviesList) {
+      if (Number(m.vote_average) > 0 || m.imdb_id || m.trailerUrl) {
+        tursoMetaByKey.set(movieIdentityKey(m), m);
       }
     }
 
@@ -1308,14 +1363,15 @@ export default function AdminPage() {
     let skippedCount = 0;
 
     for (const incoming of uniqueIncoming) {
+      const incomingKey = movieIdentityKey(incoming);
       const sameId = existingById.get(String(incoming.id));
-      const sameKey = existingByKey.get(movieIdentityKey(incoming));
+      const sameKey = existingByKey.get(incomingKey);
       const prev =
         sameId && sameKey && String(sameId.id) !== String(sameKey.id)
           ? scoreMovieForKeep(sameKey) > scoreMovieForKeep(sameId)
             ? sameKey
             : sameId
-          : sameId || sameKey;
+          : sameId || sameKey || tursoMetaByKey.get(incomingKey);
 
       const cleanIncomingDownloads = sanitizeDownloads(incoming.downloads);
       const cleanPrevDownloads = prev ? sanitizeDownloads(prev.downloads) : [];
@@ -1389,7 +1445,7 @@ export default function AdminPage() {
 
     if (replaceCategories && (adminPermissions.canDeleteMovies || isSuperAdmin)) {
       const staleSet = new Set(staleIdsToDelete);
-      for (const existingMovie of moviesList) {
+      for (const existingMovie of compareMovies) {
         const existingId = String(existingMovie.id);
         if (
           incomingCategories.has(String(existingMovie.category || '').trim()) &&
@@ -1420,10 +1476,10 @@ export default function AdminPage() {
 
     const batchSize = 25;
     let rtdbSavedCount = 0;
-    let rtdbFailed = false;
-    let lastRtdbError = null;
+    let rtdbFailed = !fbState.rtdbReachable;
+    let lastRtdbError = fbState.rtdbError ? new Error(fbState.rtdbError) : null;
 
-    if (finalToWrite.length > 0 && isRtdbHealthyNow()) {
+    if (finalToWrite.length > 0 && fbState.rtdbReachable && isRtdbHealthyNow()) {
       for (let i = 0; i < finalToWrite.length; i += batchSize) {
         const batch = finalToWrite.slice(i, i + batchSize);
         try {
@@ -1441,7 +1497,7 @@ export default function AdminPage() {
           break;
         }
       }
-    } else if (finalToWrite.length > 0) {
+    } else if (finalToWrite.length > 0 && !rtdbFailed) {
       rtdbFailed = true;
     }
 
@@ -1462,6 +1518,22 @@ export default function AdminPage() {
     }
 
     const deleteRes = await deleteMovieIdsInBatches(staleIdsToDelete);
+    if (deleteRes.rtdbFailed) {
+      rtdbFailed = true;
+    }
+    if (!rtdbFailed && Array.isArray(firebaseMoviesRef.current)) {
+      const deletedSet = new Set(staleIdsToDelete.map(String));
+      const writtenMap = new Map(finalToWrite.map((m) => [String(m.id), m]));
+      const nextFb = firebaseMoviesRef.current
+        .filter((m) => !deletedSet.has(String(m.id)))
+        .map((m) => writtenMap.get(String(m.id)) || m);
+      for (const m of finalToWrite) {
+        if (!firebaseMoviesRef.current.some((old) => String(old.id) === String(m.id))) {
+          nextFb.unshift(m);
+        }
+      }
+      firebaseMoviesRef.current = nextFb;
+    }
     if (rtdbFailed && tursoSynced) upsertLocalMovies(finalToWrite);
     if (deleteRes.rtdbFailed && deleteRes.tursoSuccess > 0) {
       removeLocalMovieIds(staleIdsToDelete);
@@ -1478,6 +1550,7 @@ export default function AdminPage() {
       autoRatedCount,
       cleanedCount: staleIdsToDelete.length,
       rtdbFailed,
+      rtdbError: lastRtdbError?.message || fbState.rtdbError || '',
       tursoSynced,
     };
   };
@@ -1633,6 +1706,10 @@ export default function AdminPage() {
         return;
       }
 
+      const fbState = await resolveFirebaseBaselineMovies();
+      const checkList =
+        fbState.rtdbReachable && Array.isArray(fbState.list) ? fbState.list : moviesList;
+
       let replaceCategoryFlag = false;
       if (
         categoryOnly &&
@@ -1640,7 +1717,7 @@ export default function AdminPage() {
         (adminPermissions.canDeleteMovies || isSuperAdmin)
       ) {
         const targetIds = new Set(targetMovies.map((m) => String(m.id)));
-        const obsoleteCount = moviesList.filter(
+        const obsoleteCount = checkList.filter(
           (m) => m.category === movieCategoryFilter && !targetIds.has(String(m.id))
         ).length;
         if (obsoleteCount > 0) {
@@ -1660,10 +1737,10 @@ export default function AdminPage() {
         categoryOnly && movieCategoryFilter !== 'All'
           ? `Synced ${movieCategoryFilter} Catalog to Firebase`
           : 'Synced Local Catalog to Firebase',
-        { replaceCategories: replaceCategoryFlag }
+        { replaceCategories: replaceCategoryFlag, fbState }
       );
       const targetDesc = summary.rtdbFailed
-        ? 'Turso Failover'
+        ? `Turso Failover${summary.rtdbError ? ` (${summary.rtdbError})` : ''}`
         : summary.tursoSynced
         ? 'Firebase + Turso'
         : 'Firebase';
@@ -1724,9 +1801,9 @@ export default function AdminPage() {
         { replaceCategories: importReplaceCategory }
       );
       setStatusMsg(
-        `Imported "${sanitizeText(file.name, 80)}": ${summary.addedCount} new added, ${summary.updatedCount} updated, ${summary.skippedCount} skipped${
+        `${summary.rtdbFailed ? 'Turso Failover — ' : ''}Imported "${sanitizeText(file.name, 80)}": ${summary.addedCount} new added, ${summary.updatedCount} updated, ${summary.skippedCount} skipped${
           summary.autoRatedCount > 0 ? `, ${summary.autoRatedCount} auto-rated` : ''
-        }${summary.cleanedCount > 0 ? `, ${summary.cleanedCount} old items replaced` : ''}!`
+        }${summary.cleanedCount > 0 ? `, ${summary.cleanedCount} old items replaced` : ''}${summary.rtdbFailed && summary.rtdbError ? ` (Firebase: ${summary.rtdbError})` : ''}!`
       );
     } catch (err) {
       setErrorMsg(err.message || 'Failed to import JSON file.');
@@ -1937,11 +2014,36 @@ export default function AdminPage() {
         setStatusMsg('');
         return;
       }
+      const fbState = await resolveFirebaseBaselineMovies();
+      const checkList =
+        fbState.rtdbReachable && Array.isArray(fbState.list) ? fbState.list : moviesList;
+      let replaceCategoryFlag = false;
+      if (
+        movieCategoryFilter !== 'All' &&
+        (adminPermissions.canDeleteMovies || isSuperAdmin)
+      ) {
+        const targetIds = new Set(targetMovies.map((m) => String(m.id)));
+        const obsoleteCount = checkList.filter(
+          (m) => m.category === movieCategoryFilter && !targetIds.has(String(m.id))
+        ).length;
+        if (obsoleteCount > 0) {
+          const ok = window.confirm(
+            `Found ${obsoleteCount} old item(s) in "${movieCategoryFilter}" not in the updated catalog. Replace "${movieCategoryFilter}" in both databases?`
+          );
+          if (!ok) {
+            setStatusMsg('');
+            return;
+          }
+          replaceCategoryFlag = true;
+        }
+      }
+
       const summary = await writeMoviesBatchToFirebase(
         targetMovies,
         movieCategoryFilter !== 'All'
           ? `Synced ${movieCategoryFilter} to Firebase + Turso`
-          : 'Synced Full Catalog to Firebase + Turso'
+          : 'Synced Full Catalog to Firebase + Turso',
+        { replaceCategories: replaceCategoryFlag, fbState }
       );
       const tursoAvailable = await probeTursoAvailability().catch(() => false);
       setTursoReady(Boolean(tursoAvailable));
@@ -1956,16 +2058,18 @@ export default function AdminPage() {
       if (tursoAvailable && fullTursoSynced) {
         setStatusMsg(
           summary.rtdbFailed
-            ? `Synced ${targetMovies.length} movies to Turso (Firebase unavailable/limit failover)!`
+            ? `Synced ${targetMovies.length} movies to Turso (Firebase unavailable${summary.rtdbError ? `: ${summary.rtdbError}` : ' / limit failover'})!`
             : `Synced Firebase (+${summary.addedCount} new, ${summary.updatedCount} updated, ${summary.skippedCount} skipped${
                 summary.autoRatedCount > 0 ? `, ${summary.autoRatedCount} auto-rated` : ''
               }${summary.cleanedCount > 0 ? `, ${summary.cleanedCount} duplicates replaced` : ''}) & Turso (${targetMovies.length} movies)!`
         );
       } else {
         setStatusMsg(
-          `Synced Firebase (+${summary.addedCount} new, ${summary.updatedCount} updated, ${summary.skippedCount} skipped${
-            summary.autoRatedCount > 0 ? `, ${summary.autoRatedCount} auto-rated` : ''
-          }${summary.cleanedCount > 0 ? `, ${summary.cleanedCount} duplicates replaced` : ''})!`
+          summary.rtdbFailed
+            ? `Turso Failover (${summary.rtdbError || 'Firebase RTDB unavailable'})`
+            : `Synced Firebase (+${summary.addedCount} new, ${summary.updatedCount} updated, ${summary.skippedCount} skipped${
+                summary.autoRatedCount > 0 ? `, ${summary.autoRatedCount} auto-rated` : ''
+              }${summary.cleanedCount > 0 ? `, ${summary.cleanedCount} duplicates replaced` : ''})!`
         );
       }
     } catch (err) {
