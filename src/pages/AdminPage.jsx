@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, Navigate, useLocation } from 'react-router-dom';
+import { getToken } from 'firebase/app-check';
 import {
   get,
   limitToLast,
@@ -46,7 +47,7 @@ import { useAuth } from '../context/AuthContext';
 import ApkDownloadButton from '../components/ApkDownloadButton';
 import { loadCatalogMovies, mergeWithCatalog } from '../data/catalogMovies';
 import { DEFAULT_CATEGORIES, mergeCategories } from '../data/categories';
-import { rtdb } from '../firebase';
+import { appCheck, auth, rtdb } from '../firebase';
 import { getTodayKey } from '../services/analyticsTracker';
 import {
   AD_NETWORKS,
@@ -1284,7 +1285,11 @@ export default function AdminPage() {
     }
   };
 
-  const resolveFirebaseBaselineMovies = async () => {
+  const resolveFirebaseBaselineMovies = async ({
+    targetMovies = [],
+    catalogMovies = [],
+    categoryFilter = 'All',
+  } = {}) => {
     if (Array.isArray(firebaseMoviesRef.current)) {
       clearRtdbDegraded();
       return { list: firebaseMoviesRef.current, rtdbReachable: true, rtdbError: '' };
@@ -1296,17 +1301,131 @@ export default function AdminPage() {
         rtdbError: 'Firebase RTDB not configured',
       };
     }
+
+    const withRaceTimeout = (promise, ms, msg) => {
+      let tid = null;
+      const tp = new Promise((_, reject) => {
+        tid = setTimeout(() => reject(new Error(msg)), ms);
+      });
+      return Promise.race([promise, tp]).finally(() => {
+        if (tid) clearTimeout(tid);
+      });
+    };
+
+    // Fast targeted RTDB check for small/category batches (~200KB vs 18MB full catalog)
+    if (targetMovies.length > 0 && targetMovies.length <= 250) {
+      try {
+        setStatusMsg(`Checking ${targetMovies.length} item(s) against Firebase RTDB...`);
+        const foundList = [];
+        const batchSize = 25;
+        for (let i = 0; i < targetMovies.length; i += batchSize) {
+          const batch = targetMovies.slice(i, i + batchSize);
+          const snaps = await withRaceTimeout(
+            Promise.all(batch.map((m) => get(ref(rtdb, `custom_movies/${m.id}`)))),
+            12000,
+            'Firebase RTDB item check timed out'
+          );
+          snaps.forEach((snap, idx) => {
+            const val = snap.val();
+            if (val) foundList.push({ id: String(batch[idx].id), ...val });
+          });
+        }
+
+        // Optionally detect obsolete keys in this category without downloading all 4,700 docs
+        if (categoryFilter && categoryFilter !== 'All') {
+          try {
+            const dbUrl = String(rtdb.app?.options?.databaseURL || '')
+              .trim()
+              .replace(/\/$/, '');
+            if (dbUrl) {
+              setStatusMsg(`Scanning "${categoryFilter}" keys in Firebase RTDB...`);
+              const idToken = auth?.currentUser
+                ? await auth.currentUser.getIdToken().catch(() => '')
+                : '';
+              const acToken = appCheck
+                ? await getToken(appCheck, false)
+                    .then((r) => r?.token || '')
+                    .catch(() => '')
+                : '';
+              const ctrl = new AbortController();
+              const sTimer = setTimeout(() => ctrl.abort(), 16000);
+              const shallowUrl = `${dbUrl}/custom_movies.json?shallow=true${
+                idToken ? `&auth=${encodeURIComponent(idToken)}` : ''
+              }`;
+              const res = await fetch(shallowUrl, {
+                signal: ctrl.signal,
+                headers: acToken ? { 'X-Firebase-AppCheck': acToken } : {},
+              }).finally(() => clearTimeout(sTimer));
+
+              if (res.ok) {
+                const shallowKeys = Object.keys((await res.json()) || {});
+                const incomingIds = new Set(targetMovies.map((m) => String(m.id)));
+                const otherCatIds = new Set(
+                  catalogMovies
+                    .filter((m) => m.category && m.category !== categoryFilter)
+                    .map((m) => String(m.id))
+                );
+                const candidateKeys = shallowKeys
+                  .filter((k) => !incomingIds.has(k) && !otherCatIds.has(k))
+                  .slice(0, 600);
+
+                const catBatchSize = 30;
+                for (let i = 0; i < candidateKeys.length; i += catBatchSize) {
+                  const kBatch = candidateKeys.slice(i, i + catBatchSize);
+                  const catSnaps = await withRaceTimeout(
+                    Promise.all(
+                      kBatch.map((k) => get(ref(rtdb, `custom_movies/${k}/category`)))
+                    ),
+                    10000,
+                    'Firebase category scan timed out'
+                  );
+                  catSnaps.forEach((snap, idx) => {
+                    if (snap.val() === categoryFilter) {
+                      foundList.push({ id: kBatch[idx], category: categoryFilter });
+                    }
+                  });
+                }
+              }
+            }
+          } catch {
+            // Non-fatal: still sync target items even if shallow obsolete scan was skipped
+          }
+        }
+
+        clearRtdbDegraded();
+        return { list: foundList, rtdbReachable: true, rtdbError: '' };
+      } catch (err) {
+        markRtdbDegraded();
+        return {
+          list: null,
+          rtdbReachable: false,
+          rtdbError: err?.message || 'Firebase RTDB unreachable',
+        };
+      }
+    }
+
     let timerId = null;
+    let pollId = null;
     try {
-      const timeoutPromise = new Promise((_, reject) => {
+      setStatusMsg('Reading Firebase RTDB catalog (may take 10–25s)...');
+      const snapPromise = new Promise((resolve, reject) => {
+        pollId = setInterval(() => {
+          if (Array.isArray(firebaseMoviesRef.current)) {
+            resolve({ fromRef: firebaseMoviesRef.current });
+          }
+        }, 300);
         timerId = setTimeout(
           () => reject(new Error('Firebase RTDB read timed out')),
-          7000
+          25000
         );
+        get(ref(rtdb, 'custom_movies'))
+          .then((snap) => resolve({ snap }))
+          .catch(reject);
       });
-      const snap = await Promise.race([get(ref(rtdb, 'custom_movies')), timeoutPromise]);
-      const data = snap.val() || {};
-      const list = Object.entries(data).map(([id, val]) => ({ id, ...val }));
+      const result = await snapPromise;
+      const list = result.fromRef
+        ? result.fromRef
+        : Object.entries(result.snap.val() || {}).map(([id, val]) => ({ id, ...val }));
       clearRtdbDegraded();
       firebaseMoviesRef.current = list;
       return { list, rtdbReachable: true, rtdbError: '' };
@@ -1319,6 +1438,7 @@ export default function AdminPage() {
       };
     } finally {
       if (timerId) clearTimeout(timerId);
+      if (pollId) clearInterval(pollId);
     }
   };
 
@@ -1335,7 +1455,14 @@ export default function AdminPage() {
       uniqueIncoming.map((m) => String(m.category || '').trim()).filter(Boolean)
     );
 
-    const fbState = providedFbState || (await resolveFirebaseBaselineMovies());
+    const fbState =
+      providedFbState ||
+      (await resolveFirebaseBaselineMovies({
+        targetMovies: uniqueIncoming,
+        catalogMovies: replaceCategories ? await loadCatalogMovies().catch(() => []) : [],
+        categoryFilter:
+          incomingCategories.size === 1 ? [...incomingCategories][0] : 'All',
+      }));
     const compareMovies =
       fbState.rtdbReachable && Array.isArray(fbState.list) ? fbState.list : moviesList;
 
@@ -1706,7 +1833,11 @@ export default function AdminPage() {
         return;
       }
 
-      const fbState = await resolveFirebaseBaselineMovies();
+      const fbState = await resolveFirebaseBaselineMovies({
+        targetMovies,
+        catalogMovies,
+        categoryFilter: categoryOnly ? movieCategoryFilter : 'All',
+      });
       const checkList =
         fbState.rtdbReachable && Array.isArray(fbState.list) ? fbState.list : moviesList;
 
@@ -2014,7 +2145,11 @@ export default function AdminPage() {
         setStatusMsg('');
         return;
       }
-      const fbState = await resolveFirebaseBaselineMovies();
+      const fbState = await resolveFirebaseBaselineMovies({
+        targetMovies,
+        catalogMovies,
+        categoryFilter: movieCategoryFilter,
+      });
       const checkList =
         fbState.rtdbReachable && Array.isArray(fbState.list) ? fbState.list : moviesList;
       let replaceCategoryFlag = false;
