@@ -53,29 +53,43 @@ async function main() {
       )
     : [];
 
+  const runBatchWithRetry = async (stmts, retries = 3) => {
+    let lastErr;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        return await tursoExecuteServer(stmts, process.env);
+      } catch (err) {
+        lastErr = err;
+        if (attempt < retries) {
+          await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+        }
+      }
+    }
+    throw lastErr;
+  };
+
   await ensureTursoServerSchema(process.env);
   if (replaceCategory) {
     const categoriesToClear = categoryFilter
       ? [categoryFilter]
       : [...new Set(valid.map((m) => m.category).filter(Boolean))];
     if (categoriesToClear.length > 0) {
-      await tursoExecuteServer(
+      await runBatchWithRetry(
         categoriesToClear.map((cat) => ({
           sql: 'DELETE FROM custom_movies WHERE category = ?',
           args: [cat],
-        })),
-        process.env
+        }))
       );
       console.log(`Cleared old Turso entries for categories: ${categoriesToClear.join(', ')}`);
     }
   }
 
-  const batchSize = 50;
+  const batchSize = 25;
   for (let i = 0; i < valid.length; i += batchSize) {
     const chunk = valid.slice(i, i + batchSize);
-    await tursoExecuteServer(chunk.map(buildMovieUpsertStmt), process.env);
+    await runBatchWithRetry(chunk.map(buildMovieUpsertStmt));
     const done = Math.min(i + chunk.length, valid.length);
-    if (done % 500 === 0 || done === valid.length) {
+    if (done % 250 === 0 || done === valid.length) {
       console.log(`Turso server sync: ${done} / ${valid.length}`);
     }
   }
